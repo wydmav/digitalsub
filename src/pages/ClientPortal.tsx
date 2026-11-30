@@ -414,9 +414,16 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
                       <div className="border-t border-[#E5E5EA] pt-4 space-y-1">
                         <p className="font-mono text-2xl font-semibold tabular-nums text-[#1D1D1F]">
                           {plan.isCustom ? 'Custom' : formatMaloti(plan.monthlyFeeExclVat)}
-                          {!plan.isCustom && <span className="text-xs font-normal text-[#6E6E73]"> / mo excl. VAT</span>}
+                          {!plan.isCustom && (
+                            <span className="text-xs font-normal text-[#6E6E73]">
+                              {plan.code === 'Mobility' ? ' / 30 days excl. VAT' : ' / mo excl. VAT'}
+                            </span>
+                          )}
                         </p>
                         <p className="text-xs text-[#424245]">Fair usage: {plan.fairUsageThreshold}</p>
+                        {plan.pricingNote && (
+                          <p className="text-xs font-medium text-[#EA580C] pt-0.5">{plan.pricingNote}</p>
+                        )}
                       </div>
                     </div>
                   ))}

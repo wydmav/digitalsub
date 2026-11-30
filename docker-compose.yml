@@ -1,0 +1,54 @@
+services:
+  tconnect-db:
+    image: postgres:16-alpine
+    container_name: tconnect-v2-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${SQL_USER}
+      POSTGRES_PASSWORD: ${SQL_PASSWORD}
+      POSTGRES_DB: ${SQL_DB_NAME}
+    volumes:
+      - tconnect_v2_pgdata:/var/lib/postgresql/data
+    networks:
+      - tconnect_v2_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${SQL_USER} -d ${SQL_DB_NAME}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build: .
+    container_name: tconnect-v2-app
+    restart: unless-stopped
+    depends_on:
+      tconnect-db:
+        condition: service_healthy
+    ports:
+      # Bound to localhost only on port 4100 so it never conflicts with other platforms on 80/443/3000
+      - "127.0.0.1:${APP_PORT:-4100}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SQL_HOST: tconnect-db
+      SQL_DB_NAME: ${SQL_DB_NAME}
+      SQL_USER: ${SQL_USER}
+      SQL_PASSWORD: ${SQL_PASSWORD}
+      SQL_ADMIN_USER: ${SQL_USER}
+      SQL_ADMIN_PASSWORD: ${SQL_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM: ${EMAIL_FROM:-T-Connect <no-reply@tconnect.africa>}
+    networks:
+      - tconnect_v2_net
+
+volumes:
+  tconnect_v2_pgdata:
+
+networks:
+  tconnect_v2_net:
+    driver: bridge

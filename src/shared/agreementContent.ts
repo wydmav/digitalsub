@@ -5,6 +5,7 @@ export interface RateCardPlan {
   monthlyFeeExclVat: number;
   fairUsageThreshold: string;
   isCustom?: boolean;
+  pricingNote?: string;
 }
 
 export interface VolumeTier {
@@ -118,35 +119,36 @@ export const DEFAULT_RATE_CARD_PLANS: RateCardPlan[] = [
     code: 'Lite',
     name: 'Connect Lite',
     audience: 'Small offices & single branches',
-    monthlyFeeExclVat: 2450,
+    monthlyFeeExclVat: 1995,
     fairUsageThreshold: '100 GB / month',
   },
   {
     code: 'Core',
     name: 'Connect Core',
     audience: 'Growing teams & commercial offices',
-    monthlyFeeExclVat: 4950,
+    monthlyFeeExclVat: 3800,
     fairUsageThreshold: '500 GB / month',
   },
   {
     code: 'Mobility',
     name: 'Connect Mobility',
     audience: 'Field units, fleets & roaming operations',
-    monthlyFeeExclVat: 6850,
+    monthlyFeeExclVat: 1995,
     fairUsageThreshold: '500 GB / month (in-motion)',
+    pricingNote: 'Rental options of up to 3 days available · 30 days: M 1,995.00',
   },
   {
     code: 'Ultra',
     name: 'Connect Ultra',
     audience: 'High-throughput headquarters & depots',
-    monthlyFeeExclVat: 8450,
+    monthlyFeeExclVat: 5300,
     fairUsageThreshold: '1 TB / month',
   },
   {
     code: 'Impact',
     name: 'Connect Impact',
     audience: 'Schools, clinics, hospitals & community hubs',
-    monthlyFeeExclVat: 9950,
+    monthlyFeeExclVat: 3800,
     fairUsageThreshold: '2 TB / month',
   },
   {

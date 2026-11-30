@@ -99,11 +99,16 @@ export const MasterAgreementReader: React.FC<MasterAgreementReaderProps> = ({ ra
               <tbody className="divide-y divide-[#E5E5EA]">
                 {rateCard.plans.map((plan) => (
                   <tr key={plan.code} className="hover:bg-[#FAFAFA]">
-                    <td className="px-4 py-3.5 font-semibold text-[#1D1D1F]">{plan.name}</td>
+                    <td className="px-4 py-3.5 font-semibold text-[#1D1D1F]">
+                      <div>{plan.name}</div>
+                      {plan.pricingNote && (
+                        <div className="mt-0.5 text-xs font-normal text-[#EA580C]">{plan.pricingNote}</div>
+                      )}
+                    </td>
                     <td className="px-4 py-3.5 text-[#6E6E73]">{plan.audience}</td>
                     <td className="px-4 py-3.5 text-[#424245]">{plan.fairUsageThreshold}</td>
                     <td className="px-4 py-3.5 text-right font-mono tabular-nums font-medium text-[#1D1D1F]">
-                      {plan.isCustom ? 'As per Site Order' : formatMaloti(plan.monthlyFeeExclVat)}
+                      {plan.isCustom ? 'As per Site Order' : `${formatMaloti(plan.monthlyFeeExclVat)} / mo`}
                     </td>
                   </tr>
                 ))}

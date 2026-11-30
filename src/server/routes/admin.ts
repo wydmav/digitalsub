@@ -133,6 +133,7 @@ const rateCardUpdateSchema = z.object({
       monthlyFeeExclVat: z.number().min(0).max(5_000_000),
       fairUsageThreshold: z.string().trim().max(160),
       isCustom: z.boolean().optional(),
+      pricingNote: z.string().trim().max(240).optional(),
     })
   ),
   adHocCharges: z.object({

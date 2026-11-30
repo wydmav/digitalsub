@@ -423,6 +423,9 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
                         {p.isCustom ? 'Custom' : `${formatMaloti(p.monthlyFeeExclVat)}/mo`}
                       </span>
                     </div>
+                    {p.pricingNote && (
+                      <p className="mt-1.5 text-[11px] font-medium text-[#EA580C]">{p.pricingNote}</p>
+                    )}
                   </button>
                 );
               })}

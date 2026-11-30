@@ -280,6 +280,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               <tr>
                 <th className="px-4 py-2.5">Plan</th>
                 <th className="px-4 py-2.5">Fair Usage Threshold</th>
+                <th className="px-4 py-2.5">Pricing Note (Optional)</th>
                 <th className="px-4 py-2.5 text-right w-40">Monthly Fee (M, excl. VAT)</th>
               </tr>
             </thead>
@@ -295,6 +296,20 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                           prev.map((item, i) => (i === idx ? { ...item, fairUsageThreshold: e.target.value } : item))
                         )
                       }
+                      className="tc-input py-1.5 text-xs"
+                    />
+                  </td>
+                  <td className="px-4 py-2.5">
+                    <input
+                      value={p.pricingNote ?? ''}
+                      onChange={(e) =>
+                        setPlans((prev) =>
+                          prev.map((item, i) =>
+                            i === idx ? { ...item, pricingNote: e.target.value || undefined } : item
+                          )
+                        )
+                      }
+                      placeholder="e.g. Rental options available"
                       className="tc-input py-1.5 text-xs"
                     />
                   </td>
