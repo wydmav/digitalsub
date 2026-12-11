@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { eq } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, insertReturning, updateReturning } from '../db/index.ts';
 import { clientAccounts } from '../db/schema.ts';
 import { adminFirebaseAuth } from '../lib/firebase-admin.ts';
 
@@ -204,30 +204,36 @@ export async function requireClientAuth(
     const firstName = nameParts[0] || '';
     const lastName = nameParts.slice(1).join(' ');
 
-    const [upserted] = await db
-      .insert(clientAccounts)
-      .values({
+    const existingRows = await db
+      .select()
+      .from(clientAccounts)
+      .where(eq(clientAccounts.email, emailLower))
+      .limit(1);
+
+    let accountRow;
+    if (existingRows.length > 0) {
+      const updatedRows = await updateReturning(
+        clientAccounts,
+        { uid: decoded.uid, updatedAt: new Date() },
+        eq(clientAccounts.id, existingRows[0].id)
+      );
+      accountRow = updatedRows[0] ?? existingRows[0];
+    } else {
+      accountRow = await insertReturning(clientAccounts, {
         uid: decoded.uid,
         email: emailLower,
         firstName,
         lastName,
-      })
-      .onConflictDoUpdate({
-        target: clientAccounts.email,
-        set: {
-          uid: decoded.uid,
-          updatedAt: new Date(),
-        },
-      })
-      .returning({
-        id: clientAccounts.id,
-        email: clientAccounts.email,
-        firstName: clientAccounts.firstName,
-        lastName: clientAccounts.lastName,
-        phoneE164: clientAccounts.phoneE164,
       });
+    }
 
-    req.clientUser = upserted;
+    req.clientUser = {
+      id: accountRow.id,
+      email: accountRow.email,
+      firstName: accountRow.firstName,
+      lastName: accountRow.lastName,
+      phoneE164: accountRow.phoneE164,
+    };
     next();
   } catch {
     res.status(401).json({ error: 'Invalid or expired client session.' });

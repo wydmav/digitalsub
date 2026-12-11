@@ -1,5 +1,10 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { signInWithPopup, signOut as firebaseSignOut } from 'firebase/auth';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  getRedirectResult,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut as firebaseSignOut,
+} from 'firebase/auth';
 import { ArrowRight, LogOut, ShieldCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark.tsx';
 import { MasterAgreementReader } from '../components/MasterAgreementReader.tsx';
@@ -7,7 +12,7 @@ import { PrintableAgreementModal } from '../components/PrintableAgreementModal.t
 import { ClientInstallationHandover } from '../components/client/ClientInstallationHandover.tsx';
 import { PartAApplicationForm } from '../components/client/PartAApplicationForm.tsx';
 import { SiteOrderBuilder } from '../components/client/SiteOrderBuilder.tsx';
-import { clientApi, setClientToken } from '../lib/api.ts';
+import { clientApi, getClientToken, setClientToken } from '../lib/api.ts';
 import { firebaseAuth, googleAuthProvider } from '../lib/firebase.ts';
 import { TCONNECT_ENTITY, formatMaloti } from '../shared/agreementContent.ts';
 import type {
@@ -31,9 +36,53 @@ interface ClientPortalProps {
 
 type WorkspaceTab = 'application' | 'sites' | 'schedule3' | 'handover' | 'terms';
 
+const TAB_TO_PATH: Record<WorkspaceTab, string> = {
+  application: '/portal/application',
+  sites: '/portal/sites',
+  schedule3: '/portal/register',
+  handover: '/portal/handover',
+  terms: '/portal/terms',
+};
+
+function parseTabFromPath(pathname: string): WorkspaceTab | null {
+  switch (pathname) {
+    case '/portal':
+    case '/portal/application':
+      return 'application';
+    case '/portal/sites':
+      return 'sites';
+    case '/portal/register':
+      return 'schedule3';
+    case '/portal/handover':
+      return 'handover';
+    case '/portal/terms':
+      return 'terms';
+    default:
+      return null;
+  }
+}
+
+function formatGoogleAuthError(err: unknown): string {
+  const code = (err as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+      return 'Google Sign-In window was closed before completing sign-in.';
+    case 'auth/unauthorized-domain':
+      return `Google Sign-In is not yet authorised for "${window.location.hostname}". Add this domain in Firebase Console → Authentication → Settings → Authorized domains.`;
+    case 'auth/operation-not-allowed':
+      return 'Google Sign-In provider is disabled in Firebase Authentication settings.';
+    case 'auth/network-request-failed':
+      return 'Network error while contacting Google Sign-In. Check your connection or Content-Security-Policy settings.';
+    default:
+      return err instanceof Error ? err.message : 'Google Sign-In could not be completed.';
+  }
+}
+
 export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) => {
   const [user, setUser] = useState<ClientUser | null>(null);
-  const [authMode, setAuthMode] = useState<'login' | 'register'>('register');
+  const [authMode, setAuthMode] = useState<'login' | 'register'>(() =>
+    window.location.pathname.startsWith('/portal') ? 'login' : 'register'
+  );
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
@@ -42,9 +91,19 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(() =>
+    window.location.pathname.startsWith('/portal')
+      ? 'Please sign in to access your T-Connect client portal.'
+      : null
+  );
   const [authLoading, setAuthLoading] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('application');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(
+    () => parseTabFromPath(window.location.pathname) ?? 'application'
+  );
+  const pendingTabRef = useRef<WorkspaceTab>(
+    parseTabFromPath(window.location.pathname) ?? 'application'
+  );
   const [rateCard, setRateCard] = useState<RateCardConfigData | null>(null);
   const [application, setApplication] = useState<MasterApplicationRecord | null>(null);
   const [siteOrders, setSiteOrders] = useState<SiteOrderRecord[]>([]);
@@ -58,6 +117,13 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
       .get<RateCardConfigData>('/rate-card')
       .then(setRateCard)
       .catch(() => {});
+  }, []);
+
+  // If user landed directly on /portal/* while unauthenticated, strip URL back to /
+  useEffect(() => {
+    if (!getClientToken() && window.location.pathname.startsWith('/portal')) {
+      window.history.replaceState({ loggedOut: true }, '', '/');
+    }
   }, []);
 
   const loadWorkspace = useCallback(async () => {
@@ -87,9 +153,131 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
     }
   }, [user, loadWorkspace]);
 
+  const completeClientLogin = useCallback((token: string, loggedInUser: ClientUser) => {
+    setClientToken(token);
+    setAuthError(null);
+    setAuthNotice(null);
+    const targetTab = pendingTabRef.current || 'application';
+    setActiveTab(targetTab);
+    setUser(loggedInUser);
+    const targetPath = TAB_TO_PATH[targetTab];
+    window.history.pushState({ tab: targetTab, auth: true }, '', targetPath);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const navigateTab = useCallback((nextTab: WorkspaceTab) => {
+    setActiveTab(nextTab);
+    pendingTabRef.current = nextTab;
+    const nextPath = TAB_TO_PATH[nextTab];
+    if (window.location.pathname !== nextPath) {
+      window.history.pushState({ tab: nextTab, auth: true }, '', nextPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const exchangeFirebaseIdToken = useCallback(
+    async (idToken: string) => {
+      const res = await clientApi.post<{ token: string; user: ClientUser }>('/auth/google', {
+        idToken,
+      });
+      // Immediately clear transient Firebase browser persistence so logout cannot auto-re-authenticate
+      try {
+        await firebaseSignOut(firebaseAuth);
+      } catch {
+        // Ignore transient cleanup failure
+      }
+      completeClientLogin(res.token, res.user);
+    },
+    [completeClientLogin]
+  );
+
+  // Handle Google Sign-In redirect fallback if popup was blocked by browser
+  useEffect(() => {
+    let active = true;
+    getRedirectResult(firebaseAuth)
+      .then(async (result) => {
+        if (!active || !result?.user) return;
+        setAuthLoading(true);
+        setAuthError(null);
+        try {
+          const idToken = await result.user.getIdToken();
+          await exchangeFirebaseIdToken(idToken);
+        } catch (err) {
+          setClientToken(null);
+          setAuthError(formatGoogleAuthError(err));
+        } finally {
+          if (active) setAuthLoading(false);
+        }
+      })
+      .catch((err) => {
+        if (active && err) {
+          setAuthError(formatGoogleAuthError(err));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [exchangeFirebaseIdToken]);
+
+  // Browser Back/Forward navigation + strict post-logout Back-button re-login guard
+  useEffect(() => {
+    const enforceLoggedOutState = () => {
+      setClientToken(null);
+      setUser(null);
+      setApplication(null);
+      setSiteOrders([]);
+      setReports([]);
+      setShowPrintModal(false);
+      setAuthMode('login');
+      setAuthNotice('You have signed out. Please sign in again to access your portal.');
+      if (window.location.pathname.startsWith('/portal')) {
+        window.history.replaceState({ loggedOut: true }, '', '/');
+      }
+    };
+
+    const onPopState = () => {
+      const path = window.location.pathname;
+      if (path.startsWith('/admin')) return;
+
+      const hasSession = Boolean(user && getClientToken());
+      if (!hasSession) {
+        if (path.startsWith('/portal')) {
+          enforceLoggedOutState();
+        }
+        return;
+      }
+
+      const matchedTab = parseTabFromPath(path);
+      if (matchedTab) {
+        setActiveTab(matchedTab);
+        pendingTabRef.current = matchedTab;
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        // User pressed Back past the first portal tab while still signed in — keep them safely on Application
+        setActiveTab('application');
+        pendingTabRef.current = 'application';
+        window.history.replaceState({ tab: 'application', auth: true }, '', TAB_TO_PATH.application);
+      }
+    };
+
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && !getClientToken()) {
+        enforceLoggedOutState();
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [user]);
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
     if (password !== confirmPassword) {
       setAuthError('Passwords do not match.');
       return;
@@ -103,8 +291,9 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
         phone,
         password,
       });
-      setClientToken(res.token);
-      setUser(res.user);
+      setPassword('');
+      setConfirmPassword('');
+      completeClientLogin(res.token, res.user);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Registration failed.');
     } finally {
@@ -115,14 +304,15 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
     setAuthLoading(true);
     try {
       const res = await clientApi.post<{ token: string; user: ClientUser }>('/auth/login', {
         identifier,
         password,
       });
-      setClientToken(res.token);
-      setUser(res.user);
+      setPassword('');
+      completeClientLogin(res.token, res.user);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Sign-in failed.');
     } finally {
@@ -132,16 +322,26 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
 
   const handleGoogleSignIn = async () => {
     setAuthError(null);
+    setAuthNotice(null);
     setAuthLoading(true);
     try {
       const result = await signInWithPopup(firebaseAuth, googleAuthProvider);
       const idToken = await result.user.getIdToken();
-      setClientToken(idToken);
-      const me = await clientApi.get<{ user: ClientUser }>('/auth/me');
-      setUser(me.user);
+      await exchangeFirebaseIdToken(idToken);
     } catch (err) {
-      setClientToken(null);
-      setAuthError(err instanceof Error ? err.message : 'Google Sign-In could not be completed.');
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-blocked' || code === 'auth/cancelled-popup-request') {
+        try {
+          await signInWithRedirect(firebaseAuth, googleAuthProvider);
+          return;
+        } catch (redirectErr) {
+          setClientToken(null);
+          setAuthError(formatGoogleAuthError(redirectErr));
+        }
+      } else {
+        setClientToken(null);
+        setAuthError(formatGoogleAuthError(err));
+      }
     } finally {
       setAuthLoading(false);
     }
@@ -153,11 +353,21 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
     setApplication(null);
     setSiteOrders([]);
     setReports([]);
+    setShowPrintModal(false);
+    pendingTabRef.current = 'application';
+    setActiveTab('application');
+    setAuthMode('login');
+    setAuthError(null);
+    setAuthNotice('You have signed out. Please sign in again to access your portal.');
     try {
       await firebaseSignOut(firebaseAuth);
     } catch {
       // Ignore if signed in via email/phone session
     }
+    // Replace current protected URL and push a fresh logged-out guard entry so clicking Back stays on Sign In
+    window.history.replaceState({ loggedOut: true }, '', '/');
+    window.history.pushState({ loggedOut: true }, '', '/');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // -------------------------------------------------------------------------
@@ -176,14 +386,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
               </a>
               <a href="#workflow" className="hover:text-[#1D1D1F] transition-colors whitespace-nowrap shrink-0">
                 How It Works
-              </a>
-              <a
-                href={TCONNECT_ENTITY.websiteUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="hover:text-[#1D1D1F] transition-colors whitespace-nowrap shrink-0"
-              >
-                tconnect.africa
               </a>
               <button
                 type="button"
@@ -270,6 +472,12 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
                     </button>
                   </div>
                 </div>
+
+                {authNotice && !authError && (
+                  <div role="status" className="rounded-lg border border-[#D2D2D7] bg-white px-3.5 py-2.5 text-xs text-[#424245]">
+                    {authNotice}
+                  </div>
+                )}
 
                 {authError && (
                   <div role="alert" className="rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-[#B91C1C]">
@@ -475,14 +683,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
               <p className="mt-0.5">{TCONNECT_ENTITY.address}</p>
             </div>
             <div className="flex flex-wrap items-center gap-5">
-              <a
-                href={TCONNECT_ENTITY.websiteUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="hover:text-[#1D1D1F] transition-colors"
-              >
-                {TCONNECT_ENTITY.websiteDisplay}
-              </a>
               <a href={`mailto:${TCONNECT_ENTITY.salesEmail}`} className="hover:text-[#1D1D1F] transition-colors">
                 {TCONNECT_ENTITY.salesEmail}
               </a>
@@ -524,7 +724,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
                   activeTab === item.id
                     ? 'text-[#1D1D1F] border-b-2 border-[#EA580C]'
@@ -556,7 +756,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
             <button
               key={item.id}
               type="button"
-              onClick={() => setActiveTab(item.id)}
+              onClick={() => navigateTab(item.id)}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
                 activeTab === item.id ? 'bg-[#1D1D1F] text-white' : 'bg-[#F5F5F7] text-[#6E6E73]'
               }`}
@@ -582,23 +782,24 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
           </div>
         ) : (
           <>
-            {activeTab === 'application' && (
+            {/* Keep Part A and Site Orders mounted across tab switches so unsaved edits are never lost */}
+            <div className={activeTab === 'application' ? 'block' : 'hidden'}>
               <PartAApplicationForm
                 application={application}
                 onUpdated={setApplication}
                 onOpenPrint={() => setShowPrintModal(true)}
-                onOpenTerms={() => setActiveTab('terms')}
+                onOpenTerms={() => navigateTab('terms')}
               />
-            )}
+            </div>
 
-            {activeTab === 'sites' && (
+            <div className={activeTab === 'sites' ? 'block' : 'hidden'}>
               <SiteOrderBuilder
                 application={application}
                 rateCard={rateCard}
                 siteOrders={siteOrders}
                 onOrderCreated={(order) => setSiteOrders((prev) => [order, ...prev])}
               />
-            )}
+            </div>
 
             {activeTab === 'schedule3' && (
               <div className="space-y-6">
@@ -612,7 +813,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
                 {siteOrders.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[#D2D2D7] bg-[#FAFAFA] py-12 px-6 text-center space-y-3">
                     <p className="text-sm font-medium text-[#1D1D1F]">No Sites registered yet</p>
-                    <button type="button" onClick={() => setActiveTab('sites')} className="tc-btn-primary text-xs">
+                    <button type="button" onClick={() => navigateTab('sites')} className="tc-btn-primary text-xs">
                       Order Your First Site
                     </button>
                   </div>

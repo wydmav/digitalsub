@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../../db/index.ts';
+import { db, insertIgnore, insertReturning, updateReturning } from '../../db/index.ts';
 import {
   adminCredentials,
   authorisedSignatories,
@@ -210,17 +210,12 @@ async function getOrInitAdminCredential() {
 
   if (rows.length > 0) return rows[0];
 
-  const [created] = await db
-    .insert(adminCredentials)
-    .values({
-      email: ADMIN_EMAIL,
-      passwordHash: null,
-      passwordLocked: false,
-    })
-    .onConflictDoNothing()
-    .returning();
+  await insertIgnore(adminCredentials, {
+    email: ADMIN_EMAIL,
+    passwordHash: null,
+    passwordLocked: false,
+  });
 
-  if (created) return created;
   const retry = await db
     .select()
     .from(adminCredentials)
@@ -278,16 +273,17 @@ adminRouter.post('/auth/claim-password', authRateLimit(10), async (req, res) => 
     const now = new Date();
 
     // Atomic compare-and-set so it can only ever be claimed once
-    const updated = await db
-      .update(adminCredentials)
-      .set({
+    const updated = await updateReturning(
+      adminCredentials,
+      {
         passwordHash,
         passwordLocked: true,
         claimedAt: now,
         lastLoginAt: now,
-      })
-      .where(and(eq(adminCredentials.email, ADMIN_EMAIL), eq(adminCredentials.passwordLocked, false)))
-      .returning();
+      },
+      and(eq(adminCredentials.email, ADMIN_EMAIL), eq(adminCredentials.passwordLocked, false))!,
+      eq(adminCredentials.email, ADMIN_EMAIL)
+    );
 
     if (updated.length === 0) {
       res.status(403).json({ error: 'The permanent administrator password has already been claimed and locked.' });
@@ -478,11 +474,11 @@ adminRouter.patch('/applications/:id/review', requireAdminAuth, async (req, res)
       updateValues.tconnectCountersign = parsed.data.tconnectCountersign;
     }
 
-    const [updated] = await db
-      .update(masterApplications)
-      .set(updateValues)
-      .where(eq(masterApplications.id, id))
-      .returning();
+    const [updated] = await updateReturning(
+      masterApplications,
+      updateValues,
+      eq(masterApplications.id, id)
+    );
 
     if (!updated) {
       res.status(404).json({ error: 'Application not found.' });
@@ -587,9 +583,9 @@ adminRouter.patch('/site-orders/:id', requireAdminAuth, async (req, res) => {
       }
     }
 
-    const [updated] = await db
-      .update(siteOrders)
-      .set({
+    const [updated] = await updateReturning(
+      siteOrders,
+      {
         ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
         ...(parsed.data.activationDate !== undefined ? { activationDate: parsed.data.activationDate } : {}),
         ...(parsed.data.activationNoticeSent !== undefined
@@ -607,9 +603,9 @@ adminRouter.patch('/site-orders/:id', requireAdminAuth, async (req, res) => {
           ? { tconnectSignatory: parsed.data.tconnectSignatory }
           : {}),
         updatedAt: new Date(),
-      })
-      .where(eq(siteOrders.id, id))
-      .returning();
+      },
+      eq(siteOrders.id, id)
+    );
 
     res.json(updated);
   } catch (error) {
@@ -686,54 +682,47 @@ adminRouter.post('/installation-reports', requireAdminAuth, async (req, res) => 
   }
 
   try {
-    const [upserted] = await db
-      .insert(installationReports)
-      .values({
-        siteOrderId: parsed.data.siteOrderId,
-        status: parsed.data.status,
-        installationDate: parsed.data.installationDate,
-        reportDate: parsed.data.reportDate,
-        teamLead: parsed.data.teamLead,
-        teamMembers: parsed.data.teamMembers,
-        clientRepresentative: parsed.data.clientRepresentative,
-        contactNumber: parsed.data.contactNumber,
-        equipmentInstalled: parsed.data.equipmentInstalled,
-        installationDetails: parsed.data.installationDetails,
-        speedTests: parsed.data.speedTests,
-        obstructionPct: parsed.data.obstructionPct,
-        avgDownloadMbps: parsed.data.avgDownloadMbps,
-        avgUploadMbps: parsed.data.avgUploadMbps,
-        serviceWorkingAtHandover: parsed.data.serviceWorkingAtHandover,
-        planMatchesSiteOrder: parsed.data.planMatchesSiteOrder,
-        wifiCoverage: parsed.data.wifiCoverage,
-        deviations: parsed.data.deviations,
-        installerSignoff: parsed.data.installerSignoff ?? null,
-      })
-      .onConflictDoUpdate({
-        target: installationReports.siteOrderId,
-        set: {
-          status: parsed.data.status,
-          installationDate: parsed.data.installationDate,
-          reportDate: parsed.data.reportDate,
-          teamLead: parsed.data.teamLead,
-          teamMembers: parsed.data.teamMembers,
-          clientRepresentative: parsed.data.clientRepresentative,
-          contactNumber: parsed.data.contactNumber,
-          equipmentInstalled: parsed.data.equipmentInstalled,
-          installationDetails: parsed.data.installationDetails,
-          speedTests: parsed.data.speedTests,
-          obstructionPct: parsed.data.obstructionPct,
-          avgDownloadMbps: parsed.data.avgDownloadMbps,
-          avgUploadMbps: parsed.data.avgUploadMbps,
-          serviceWorkingAtHandover: parsed.data.serviceWorkingAtHandover,
-          planMatchesSiteOrder: parsed.data.planMatchesSiteOrder,
-          wifiCoverage: parsed.data.wifiCoverage,
-          deviations: parsed.data.deviations,
-          installerSignoff: parsed.data.installerSignoff ?? null,
-          updatedAt: new Date(),
-        },
-      })
-      .returning();
+    const existingReport = await db
+      .select({ id: installationReports.id })
+      .from(installationReports)
+      .where(eq(installationReports.siteOrderId, parsed.data.siteOrderId))
+      .limit(1);
+
+    const payload = {
+      status: parsed.data.status,
+      installationDate: parsed.data.installationDate,
+      reportDate: parsed.data.reportDate,
+      teamLead: parsed.data.teamLead,
+      teamMembers: parsed.data.teamMembers,
+      clientRepresentative: parsed.data.clientRepresentative,
+      contactNumber: parsed.data.contactNumber,
+      equipmentInstalled: parsed.data.equipmentInstalled,
+      installationDetails: parsed.data.installationDetails,
+      speedTests: parsed.data.speedTests,
+      obstructionPct: parsed.data.obstructionPct,
+      avgDownloadMbps: parsed.data.avgDownloadMbps,
+      avgUploadMbps: parsed.data.avgUploadMbps,
+      serviceWorkingAtHandover: parsed.data.serviceWorkingAtHandover,
+      planMatchesSiteOrder: parsed.data.planMatchesSiteOrder,
+      wifiCoverage: parsed.data.wifiCoverage,
+      deviations: parsed.data.deviations,
+      installerSignoff: parsed.data.installerSignoff ?? null,
+    };
+
+    const upserted =
+      existingReport.length > 0
+        ? (
+            await updateReturning(
+              installationReports,
+              { ...payload, updatedAt: new Date() },
+              eq(installationReports.id, existingReport[0].id)
+            )
+          )[0]
+        : await insertReturning(installationReports, {
+            siteOrderId: parsed.data.siteOrderId,
+            ...payload,
+            clientComments: '',
+          });
 
     res.json(upserted);
   } catch (error) {
@@ -787,33 +776,30 @@ adminRouter.post('/installation-reports/:id/photos', requireAdminAuth, async (re
       .delete(installationPhotos)
       .where(and(eq(installationPhotos.reportId, reportId), eq(installationPhotos.slotIndex, parsed.data.slotIndex)));
 
-    const [inserted] = await db
-      .insert(installationPhotos)
-      .values({
-        reportId,
-        slotIndex: parsed.data.slotIndex,
-        slotLabel: slot?.label || `Photo ${parsed.data.slotIndex}`,
-        fileName: canonicalFileName,
-        mimeType: parsed.data.mimeType,
-        byteSize: buf.byteLength,
-        contentBase64: rawBase64,
-        capturedAt: parsed.data.capturedAt || new Date().toISOString(),
-        gpsTag: parsed.data.gpsTag,
-      })
-      .returning({
-        id: installationPhotos.id,
-        reportId: installationPhotos.reportId,
-        slotIndex: installationPhotos.slotIndex,
-        slotLabel: installationPhotos.slotLabel,
-        fileName: installationPhotos.fileName,
-        mimeType: installationPhotos.mimeType,
-        byteSize: installationPhotos.byteSize,
-        capturedAt: installationPhotos.capturedAt,
-        gpsTag: installationPhotos.gpsTag,
-        uploadedAt: installationPhotos.uploadedAt,
-      });
+    const insertedRow = await insertReturning(installationPhotos, {
+      reportId,
+      slotIndex: parsed.data.slotIndex,
+      slotLabel: slot?.label || `Photo ${parsed.data.slotIndex}`,
+      fileName: canonicalFileName,
+      mimeType: parsed.data.mimeType,
+      byteSize: buf.byteLength,
+      contentBase64: rawBase64,
+      capturedAt: parsed.data.capturedAt || new Date().toISOString(),
+      gpsTag: parsed.data.gpsTag,
+    });
 
-    res.status(201).json(inserted);
+    res.status(201).json({
+      id: insertedRow.id,
+      reportId: insertedRow.reportId,
+      slotIndex: insertedRow.slotIndex,
+      slotLabel: insertedRow.slotLabel,
+      fileName: insertedRow.fileName,
+      mimeType: insertedRow.mimeType,
+      byteSize: insertedRow.byteSize,
+      capturedAt: insertedRow.capturedAt,
+      gpsTag: insertedRow.gpsTag,
+      uploadedAt: insertedRow.uploadedAt,
+    });
   } catch (error) {
     console.error('Upload installation photo error:', error);
     res.status(500).json({ error: 'Failed to upload installation photo.' });
@@ -885,9 +871,9 @@ adminRouter.put('/rate-card', requireAdminAuth, async (req, res) => {
 
   try {
     const current = await getOrCreateRateCard();
-    const [updated] = await db
-      .update(rateCardConfig)
-      .set({
+    const [updated] = await updateReturning(
+      rateCardConfig,
+      {
         version: parsed.data.version,
         effectiveFrom: parsed.data.effectiveFrom,
         plans: parsed.data.plans,
@@ -895,9 +881,9 @@ adminRouter.put('/rate-card', requireAdminAuth, async (req, res) => {
         volumeTiers: parsed.data.volumeTiers,
         updatedBy: ADMIN_EMAIL,
         updatedAt: new Date(),
-      })
-      .where(eq(rateCardConfig.id, current.id!))
-      .returning();
+      },
+      eq(rateCardConfig.id, current.id!)
+    );
 
     res.json(updated);
   } catch (error) {
@@ -920,7 +906,7 @@ adminRouter.get('/notifications', requireAdminAuth, async (_req, res) => {
         notifyOnSiteOrder: settings.notifyOnSiteOrder,
         notifyOnInstallationSignoff: settings.notifyOnInstallationSignoff,
         providerStatus: getActiveEmailProvider(),
-        updatedAt: settings.updatedAt.toISOString(),
+        updatedAt: new Date(settings.updatedAt).toISOString(),
       },
       logs,
     });
@@ -941,17 +927,17 @@ adminRouter.put('/notifications', requireAdminAuth, async (req, res) => {
     const current = await getOrCreateNotificationSettings();
     const uniqueRecipients = Array.from(new Set(parsed.data.recipients.map((e) => e.toLowerCase())));
 
-    const [updated] = await db
-      .update(notificationSettings)
-      .set({
+    const [updated] = await updateReturning(
+      notificationSettings,
+      {
         recipients: uniqueRecipients,
         notifyOnApplication: parsed.data.notifyOnApplication,
         notifyOnSiteOrder: parsed.data.notifyOnSiteOrder,
         notifyOnInstallationSignoff: parsed.data.notifyOnInstallationSignoff,
         updatedAt: new Date(),
-      })
-      .where(eq(notificationSettings.id, current.id))
-      .returning();
+      },
+      eq(notificationSettings.id, current.id)
+    );
 
     res.json({
       recipients: updated.recipients,
@@ -959,7 +945,7 @@ adminRouter.put('/notifications', requireAdminAuth, async (req, res) => {
       notifyOnSiteOrder: updated.notifyOnSiteOrder,
       notifyOnInstallationSignoff: updated.notifyOnInstallationSignoff,
       providerStatus: getActiveEmailProvider(),
-      updatedAt: updated.updatedAt.toISOString(),
+      updatedAt: new Date(updated.updatedAt).toISOString(),
     });
   } catch (error) {
     console.error('Admin update notifications error:', error);
@@ -1041,47 +1027,44 @@ adminRouter.post('/legacy-contracts/upload-pdf', requireAdminAuth, async (req, r
       byteSize = buf.byteLength;
     }
 
-    const [created] = await db
-      .insert(legacyContracts)
-      .values({
-        companyName: parsed.data.companyName,
-        accountNumber: parsed.data.accountNumber,
-        repName: parsed.data.repName,
-        repEmail: parsed.data.repEmail,
-        planSummary: parsed.data.planSummary,
-        monthlyFee: parsed.data.monthlyFee,
-        serviceTermMonths: parsed.data.serviceTermMonths,
-        signedDate: parsed.data.signedDate,
-        status: parsed.data.status,
-        sourceType: 'pdf_upload',
-        notes: parsed.data.notes,
-        rawMetadata: {},
-        pdfFileName: parsed.data.pdfFileName?.replace(/[^\w.\-() ]+/g, '_') ?? null,
-        pdfMimeType: parsed.data.pdfMimeType ?? null,
-        pdfByteSize: byteSize,
-        pdfBase64: rawBase64,
-      })
-      .returning({
-        id: legacyContracts.id,
-        companyName: legacyContracts.companyName,
-        accountNumber: legacyContracts.accountNumber,
-        repName: legacyContracts.repName,
-        repEmail: legacyContracts.repEmail,
-        planSummary: legacyContracts.planSummary,
-        monthlyFee: legacyContracts.monthlyFee,
-        serviceTermMonths: legacyContracts.serviceTermMonths,
-        signedDate: legacyContracts.signedDate,
-        status: legacyContracts.status,
-        sourceType: legacyContracts.sourceType,
-        notes: legacyContracts.notes,
-        rawMetadata: legacyContracts.rawMetadata,
-        pdfFileName: legacyContracts.pdfFileName,
-        pdfMimeType: legacyContracts.pdfMimeType,
-        pdfByteSize: legacyContracts.pdfByteSize,
-        importedAt: legacyContracts.importedAt,
-      });
+    const createdRow = await insertReturning(legacyContracts, {
+      companyName: parsed.data.companyName,
+      accountNumber: parsed.data.accountNumber,
+      repName: parsed.data.repName,
+      repEmail: parsed.data.repEmail,
+      planSummary: parsed.data.planSummary,
+      monthlyFee: parsed.data.monthlyFee,
+      serviceTermMonths: parsed.data.serviceTermMonths,
+      signedDate: parsed.data.signedDate,
+      status: parsed.data.status,
+      sourceType: 'pdf_upload',
+      notes: parsed.data.notes,
+      rawMetadata: {},
+      pdfFileName: parsed.data.pdfFileName?.replace(/[^\w.\-() ]+/g, '_') ?? null,
+      pdfMimeType: parsed.data.pdfMimeType ?? null,
+      pdfByteSize: byteSize,
+      pdfBase64: rawBase64,
+    });
 
-    res.status(201).json(created);
+    res.status(201).json({
+      id: createdRow.id,
+      companyName: createdRow.companyName,
+      accountNumber: createdRow.accountNumber,
+      repName: createdRow.repName,
+      repEmail: createdRow.repEmail,
+      planSummary: createdRow.planSummary,
+      monthlyFee: createdRow.monthlyFee,
+      serviceTermMonths: createdRow.serviceTermMonths,
+      signedDate: createdRow.signedDate,
+      status: createdRow.status,
+      sourceType: createdRow.sourceType,
+      notes: createdRow.notes,
+      rawMetadata: createdRow.rawMetadata,
+      pdfFileName: createdRow.pdfFileName,
+      pdfMimeType: createdRow.pdfMimeType,
+      pdfByteSize: createdRow.pdfByteSize,
+      importedAt: createdRow.importedAt,
+    });
   } catch (error) {
     console.error('Upload legacy PDF error:', error);
     res.status(500).json({ error: 'Failed to archive signed contract.' });
@@ -1096,27 +1079,24 @@ adminRouter.post('/legacy-contracts/import', requireAdminAuth, async (req, res) 
   }
 
   try {
-    const inserted = await db
-      .insert(legacyContracts)
-      .values(
-        parsed.data.records.map((rec) => ({
-          companyName: rec.companyName,
-          accountNumber: rec.accountNumber,
-          repName: rec.repName,
-          repEmail: rec.repEmail,
-          planSummary: rec.planSummary,
-          monthlyFee: rec.monthlyFee,
-          serviceTermMonths: rec.serviceTermMonths,
-          signedDate: rec.signedDate,
-          status: rec.status,
-          sourceType: parsed.data.sourceType,
-          notes: rec.notes,
-          rawMetadata: rec.rawMetadata,
-        }))
-      )
-      .returning({ id: legacyContracts.id });
+    await db.insert(legacyContracts).values(
+      parsed.data.records.map((rec) => ({
+        companyName: rec.companyName,
+        accountNumber: rec.accountNumber,
+        repName: rec.repName,
+        repEmail: rec.repEmail,
+        planSummary: rec.planSummary,
+        monthlyFee: rec.monthlyFee,
+        serviceTermMonths: rec.serviceTermMonths,
+        signedDate: rec.signedDate,
+        status: rec.status,
+        sourceType: parsed.data.sourceType,
+        notes: rec.notes,
+        rawMetadata: rec.rawMetadata,
+      }))
+    );
 
-    res.status(201).json({ importedCount: inserted.length });
+    res.status(201).json({ importedCount: parsed.data.records.length });
   } catch (error) {
     console.error('Bulk import legacy contracts error:', error);
     res.status(500).json({ error: 'Failed to import legacy contracts.' });

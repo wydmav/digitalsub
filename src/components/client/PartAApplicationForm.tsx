@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Eye, FileText, Plus, Printer, Save, Send, Trash2, Upload } from 'lucide-react';
 import { clientApi, readFileAsBase64 } from '../../lib/api.ts';
 import {
@@ -52,12 +52,29 @@ export const PartAApplicationForm: React.FC<PartAApplicationFormProps> = ({
   const [kycDocType, setKycDocType] = useState<string>(KYC_DOCUMENT_TYPES[0]);
   const [uploadingKyc, setUploadingKyc] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'pending' | 'saving' | 'saved'>('idle');
   const [submitting, setSubmitting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [previewDoc, setPreviewDoc] = useState<{ name: string; url: string; mime: string } | null>(null);
 
   const isLocked = application.status === 'approved';
+  const isFirstRenderRef = useRef(true);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef(false);
+  const latestDraftRef = useRef({
+    formData,
+    signatories,
+    clientSignature,
+    clientInitials,
+  });
+
+  latestDraftRef.current = {
+    formData,
+    signatories,
+    clientSignature,
+    clientInitials,
+  };
 
   const updateField = <K extends keyof PartAFormData>(key: K, value: PartAFormData[K]) => {
     setFormData((prev) => ({ ...prev, [key]: value }));
@@ -74,25 +91,73 @@ export const PartAApplicationForm: React.FC<PartAApplicationFormProps> = ({
     }));
   };
 
-  const handleSaveDraft = async () => {
-    setSaving(true);
-    setErrorMessage(null);
-    setStatusMessage(null);
-    try {
-      const updated = await clientApi.put<MasterApplicationRecord>('/application/draft', {
-        formData,
-        clientInitials,
-        clientSignatureData: clientSignature,
-        signatories: signatories.filter((s) => s.fullName.trim().length > 0),
-      });
-      onUpdated(updated);
-      setStatusMessage('Draft saved securely to your account.');
-      setTimeout(() => setStatusMessage(null), 4000);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to save draft.');
-    } finally {
-      setSaving(false);
+  const persistDraft = useCallback(
+    async (silent: boolean) => {
+      if (isLocked || saveInFlightRef.current) return;
+      saveInFlightRef.current = true;
+      if (silent) {
+        setAutoSaveState('saving');
+      } else {
+        setSaving(true);
+        setErrorMessage(null);
+        setStatusMessage(null);
+      }
+
+      const snapshot = latestDraftRef.current;
+      try {
+        const updated = await clientApi.put<MasterApplicationRecord>('/application/draft', {
+          formData: snapshot.formData,
+          clientInitials: snapshot.clientInitials,
+          clientSignatureData: snapshot.clientSignature,
+          signatories: snapshot.signatories.filter((s) => s.fullName.trim().length > 0),
+        });
+        onUpdated(updated);
+        setAutoSaveState('saved');
+        if (!silent) {
+          setStatusMessage('Draft saved securely to your account.');
+          window.setTimeout(() => setStatusMessage(null), 4000);
+        }
+      } catch (err) {
+        setAutoSaveState('pending');
+        if (!silent) {
+          setErrorMessage(err instanceof Error ? err.message : 'Unable to save draft.');
+        }
+      } finally {
+        saveInFlightRef.current = false;
+        if (!silent) {
+          setSaving(false);
+        }
+      }
+    },
+    [isLocked, onUpdated]
+  );
+
+  // Debounced auto-save whenever the user edits ANY Part A field, signatory, initials, or signature
+  useEffect(() => {
+    if (isFirstRenderRef.current) {
+      isFirstRenderRef.current = false;
+      return;
     }
+    if (isLocked) return;
+    setAutoSaveState('pending');
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      void persistDraft(true);
+    }, 1200);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+    };
+  }, [formData, signatories, clientSignature, clientInitials, isLocked, persistDraft]);
+
+  const handleSaveDraft = async () => {
+    if (autoSaveTimerRef.current) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    await persistDraft(false);
   };
 
   const handleSubmitApplication = async (e: React.FormEvent) => {
@@ -222,14 +287,15 @@ export const PartAApplicationForm: React.FC<PartAApplicationFormProps> = ({
         </div>
         <nav className="space-y-1" aria-label="Application sections">
           {SECTIONS.map((s) => (
-            <a
+            <button
               key={s.id}
-              href={`#${s.id}`}
-              className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#6E6E73] hover:bg-[#F5F5F7] hover:text-[#1D1D1F] transition-colors"
+              type="button"
+              onClick={() => document.getElementById(s.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+              className="w-full text-left flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm text-[#6E6E73] hover:bg-[#F5F5F7] hover:text-[#1D1D1F] transition-colors"
             >
               <span className="font-mono text-xs font-semibold text-[#86868B]">{s.code}</span>
               <span className="truncate">{s.title}</span>
-            </a>
+            </button>
           ))}
         </nav>
 
@@ -272,7 +338,16 @@ export const PartAApplicationForm: React.FC<PartAApplicationFormProps> = ({
             </h1>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
+            {!isLocked && autoSaveState !== 'idle' && (
+              <span className="text-xs text-[#6E6E73] hidden sm:inline">
+                {autoSaveState === 'saving'
+                  ? 'Auto-saving…'
+                  : autoSaveState === 'saved'
+                  ? 'All changes saved'
+                  : 'Unsaved changes…'}
+              </span>
+            )}
             {!isLocked && (
               <button
                 type="button"

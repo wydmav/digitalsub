@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer';
-import { db } from '../db/index.ts';
+import { db, insertReturning } from '../db/index.ts';
 import { notificationLogs, notificationSettings } from '../db/schema.ts';
 
 export type NotificationEventType =
@@ -24,15 +24,12 @@ export async function getOrCreateNotificationSettings() {
     if (rows.length > 0) {
       return rows[0];
     }
-    const [inserted] = await db
-      .insert(notificationSettings)
-      .values({
-        recipients: ['sales-ls@tconnect.africa', 'connect@tconnect.africa'],
-        notifyOnApplication: true,
-        notifyOnSiteOrder: true,
-        notifyOnInstallationSignoff: true,
-      })
-      .returning();
+    const inserted = await insertReturning(notificationSettings, {
+      recipients: ['sales-ls@tconnect.africa', 'connect@tconnect.africa'],
+      notifyOnApplication: true,
+      notifyOnSiteOrder: true,
+      notifyOnInstallationSignoff: true,
+    });
     return inserted;
   } catch (error) {
     console.error('Failed to load notification settings:', error);

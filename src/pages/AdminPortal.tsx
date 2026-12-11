@@ -20,7 +20,7 @@ import { SignatureStudio } from '../components/SignatureStudio.tsx';
 import { AdminInstallationBuilder } from '../components/admin/AdminInstallationBuilder.tsx';
 import { AdminLegacyArchive } from '../components/admin/AdminLegacyArchive.tsx';
 import { AdminSettingsPanel } from '../components/admin/AdminSettingsPanel.tsx';
-import { adminApi, setAdminToken } from '../lib/api.ts';
+import { adminApi, getAdminToken, setAdminToken } from '../lib/api.ts';
 import { SITE_STATUSES, formatMaloti } from '../shared/agreementContent.ts';
 import type {
   InstallationReportRecord,
@@ -37,6 +37,35 @@ interface AdminPortalProps {
 }
 
 type AdminSection = 'overview' | 'applications' | 'sites' | 'installations' | 'legacy' | 'settings';
+
+const ADMIN_SECTION_PATH: Record<AdminSection, string> = {
+  overview: '/admin/overview',
+  applications: '/admin/applications',
+  sites: '/admin/sites',
+  installations: '/admin/installations',
+  legacy: '/admin/legacy',
+  settings: '/admin/settings',
+};
+
+function parseAdminRoute(pathname: string, search: string): { section: AdminSection; appId: number | null } {
+  const params = new URLSearchParams(search);
+  const rawId = Number(params.get('appId'));
+  const appId = Number.isInteger(rawId) && rawId > 0 ? rawId : null;
+  switch (pathname) {
+    case '/admin/applications':
+      return { section: 'applications', appId };
+    case '/admin/sites':
+      return { section: 'sites', appId: null };
+    case '/admin/installations':
+      return { section: 'installations', appId: null };
+    case '/admin/legacy':
+      return { section: 'legacy', appId: null };
+    case '/admin/settings':
+      return { section: 'settings', appId: null };
+    default:
+      return { section: 'overview', appId: null };
+  }
+}
 
 interface OverviewStats {
   totalApplications: number;
@@ -60,9 +89,16 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(() =>
+    window.location.pathname.startsWith('/admin/')
+      ? 'Please sign in to access the T-Connect Admin Console.'
+      : null
+  );
   const [authBusy, setAuthBusy] = useState(false);
 
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(
+    () => parseAdminRoute(window.location.pathname, window.location.search).section
+  );
   const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [applications, setApplications] = useState<MasterApplicationRecord[]>([]);
   const [siteOrders, setSiteOrders] = useState<SiteOrderRecord[]>([]);
@@ -101,6 +137,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
   const [siteTcSig, setSiteTcSig] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!getAdminToken() && window.location.pathname.startsWith('/admin/')) {
+      window.history.replaceState({ loggedOut: true }, '', '/admin');
+    }
     adminApi
       .get<{ email: string; requiresInitialSetup: boolean; passwordLocked: boolean }>('/auth/status')
       .then((res) => {
@@ -144,9 +183,79 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
     }
   }, [authenticated, loadAdminData]);
 
+  const navigateAdminSection = useCallback((nextSection: AdminSection, appId: number | null = null) => {
+    setSection(nextSection);
+    setSelectedAppId(appId);
+    const base = ADMIN_SECTION_PATH[nextSection];
+    const url = nextSection === 'applications' && appId ? `${base}?appId=${appId}` : base;
+    if (window.location.pathname + window.location.search !== url) {
+      window.history.pushState({ adminSection: nextSection, appId, auth: true }, '', url);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  // Browser Back/Forward sync + strict post-logout Back-button re-login guard
+  useEffect(() => {
+    const enforceAdminLoggedOut = () => {
+      setAdminToken(null);
+      setAuthenticated(false);
+      setOverview(null);
+      setApplications([]);
+      setSiteOrders([]);
+      setReports([]);
+      setLegacyContracts([]);
+      setSelectedAppId(null);
+      setEditingSiteId(null);
+      setPrintApp(null);
+      setPreviewDoc(null);
+      setAuthNotice('You have signed out. Please sign in again to access the Admin Console.');
+      if (window.location.pathname.startsWith('/admin/')) {
+        window.history.replaceState({ loggedOut: true }, '', '/admin');
+      }
+    };
+
+    const onPopState = () => {
+      const path = window.location.pathname;
+      if (!path.startsWith('/admin')) return;
+
+      if (!authenticated || !getAdminToken()) {
+        if (path.startsWith('/admin/')) {
+          enforceAdminLoggedOut();
+        }
+        return;
+      }
+
+      if (path === '/admin' || path === '/admin/') {
+        setSection('overview');
+        setSelectedAppId(null);
+        window.history.replaceState({ adminSection: 'overview', appId: null, auth: true }, '', ADMIN_SECTION_PATH.overview);
+        return;
+      }
+
+      const parsed = parseAdminRoute(path, window.location.search);
+      setSection(parsed.section);
+      setSelectedAppId(parsed.appId);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    };
+
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && !getAdminToken()) {
+        enforceAdminLoggedOut();
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, [authenticated]);
+
   const handleClaimPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
     if (password.length < 10) {
       setAuthError('Choose a strong permanent password of at least 10 characters.');
       return;
@@ -167,6 +276,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       setAuthStatus({ email: 'connect@tconnect.africa', requiresInitialSetup: false, passwordLocked: true });
       setPassword('');
       setConfirmPassword('');
+      navigateAdminSection('overview');
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Failed to claim permanent password.');
     } finally {
@@ -177,6 +287,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setAuthNotice(null);
     setAuthBusy(true);
     try {
       const res = await adminApi.post<{ token: string }>('/auth/login', {
@@ -186,6 +297,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       setAdminToken(res.token);
       setAuthenticated(true);
       setPassword('');
+      navigateAdminSection('overview');
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Invalid administrator credentials.');
     } finally {
@@ -196,11 +308,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
   const handleSignOut = () => {
     setAdminToken(null);
     setAuthenticated(false);
+    setOverview(null);
+    setApplications([]);
+    setSiteOrders([]);
+    setReports([]);
+    setLegacyContracts([]);
     setSelectedAppId(null);
+    setEditingSiteId(null);
+    setPrintApp(null);
+    setPreviewDoc(null);
+    setSection('overview');
+    setAuthError(null);
+    setAuthNotice('You have signed out. Please sign in again to access the Admin Console.');
+    window.history.replaceState({ loggedOut: true }, '', '/admin');
+    window.history.pushState({ loggedOut: true }, '', '/admin');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const selectApplicationForReview = (app: MasterApplicationRecord) => {
-    setSelectedAppId(app.id);
     setReviewAccountNo(app.accountNumber || '');
     setCounterName(app.tconnectCountersign?.fullName || '');
     setCounterCapacity(app.tconnectCountersign?.capacity || 'Executive Director');
@@ -210,6 +335,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
     setCounterSig(app.tconnectCountersign?.signatureData || null);
     setCounterInitials(app.tconnectCountersign?.initials || null);
     setReviewBanner(null);
+    navigateAdminSection('applications', app.id);
   };
 
   const handleReviewDecision = async (status: 'pending' | 'reviewing' | 'approved' | 'rejected') => {
@@ -318,6 +444,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                   : 'Isolated operations console for Master Agreements, Site Orders, and Schedule 4 handovers.'}
               </p>
             </div>
+
+            {authNotice && !authError && (
+              <div role="status" className="rounded-lg border border-[#D2D2D7] bg-[#F5F5F7] px-3.5 py-2.5 text-xs text-[#424245]">
+                {authNotice}
+              </div>
+            )}
 
             {authError && (
               <div role="alert" className="rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] px-3.5 py-2.5 text-xs text-[#B91C1C]">
@@ -452,10 +584,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
               <button
                 key={item.id}
                 type="button"
-                onClick={() => {
-                  setSection(item.id);
-                  setSelectedAppId(null);
-                }}
+                onClick={() => navigateAdminSection(item.id)}
                 className={`w-full flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-colors whitespace-nowrap ${
                   section === item.id
                     ? 'bg-white text-[#1D1D1F] shadow-xs border border-[#E5E5EA]'
@@ -515,10 +644,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
             <button
               key={item.id}
               type="button"
-              onClick={() => {
-                setSection(item.id);
-                setSelectedAppId(null);
-              }}
+              onClick={() => navigateAdminSection(item.id)}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 ${
                 section === item.id ? 'bg-[#1D1D1F] text-white' : 'bg-white text-[#6E6E73]'
               }`}
@@ -583,7 +709,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                         <span className="text-xs font-semibold text-[#1D1D1F]">Latest Applications</span>
                         <button
                           type="button"
-                          onClick={() => setSection('applications')}
+                          onClick={() => navigateAdminSection('applications')}
                           className="text-xs font-medium text-[#EA580C] hover:underline"
                         >
                           View all
@@ -597,10 +723,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                             <button
                               key={app.id}
                               type="button"
-                              onClick={() => {
-                                setSection('applications');
-                                selectApplicationForReview(app);
-                              }}
+                              onClick={() => selectApplicationForReview(app)}
                               className="w-full text-left px-4 py-3 hover:bg-[#FAFAFA] flex items-center justify-between gap-3"
                             >
                               <div className="min-w-0">
@@ -623,7 +746,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                         <span className="text-xs font-semibold text-[#1D1D1F]">Recent Site Orders</span>
                         <button
                           type="button"
-                          onClick={() => setSection('sites')}
+                          onClick={() => navigateAdminSection('sites')}
                           className="text-xs font-medium text-[#EA580C] hover:underline"
                         >
                           Manage Schedule 3
@@ -662,7 +785,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                         <div>
                           <button
                             type="button"
-                            onClick={() => setSelectedAppId(null)}
+                            onClick={() => navigateAdminSection('applications')}
                             className="text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F]"
                           >
                             ← Back to Applications

@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
-import { db } from '../../db/index.ts';
+import { db, insertReturning, updateReturning } from '../../db/index.ts';
 import {
   authorisedSignatories,
   clientAccounts,
@@ -19,6 +19,7 @@ import {
   normalizeLesothoPhone,
 } from '../../shared/agreementContent.ts';
 import { createEmptyPartAFormData } from '../../shared/types.ts';
+import { adminFirebaseAuth } from '../../lib/firebase-admin.ts';
 import { dispatchNotificationEmail, escapeHtml } from '../mailer.ts';
 import { getOrCreateRateCard } from '../rateCard.ts';
 import {
@@ -172,22 +173,20 @@ clientRouter.post('/auth/register', authRateLimit(20), async (req, res) => {
     }
 
     const passwordHash = hashPassword(parsed.data.password);
-    const [created] = await db
-      .insert(clientAccounts)
-      .values({
-        email: emailLower,
-        phoneE164: normalizedPhone,
-        firstName: parsed.data.firstName,
-        lastName: parsed.data.lastName,
-        passwordHash,
-      })
-      .returning({
-        id: clientAccounts.id,
-        email: clientAccounts.email,
-        firstName: clientAccounts.firstName,
-        lastName: clientAccounts.lastName,
-        phoneE164: clientAccounts.phoneE164,
-      });
+    const createdRow = await insertReturning(clientAccounts, {
+      email: emailLower,
+      phoneE164: normalizedPhone,
+      firstName: parsed.data.firstName,
+      lastName: parsed.data.lastName,
+      passwordHash,
+    });
+    const created = {
+      id: createdRow.id,
+      email: createdRow.email,
+      firstName: createdRow.firstName,
+      lastName: createdRow.lastName,
+      phoneE164: createdRow.phoneE164,
+    };
 
     const token = issueSessionToken('client', String(created.id), created.email);
     res.status(201).json({ token, user: created });
@@ -254,6 +253,81 @@ clientRouter.post('/auth/login', authRateLimit(25), async (req, res) => {
   } catch (error) {
     console.error('Client login error:', error);
     res.status(500).json({ error: 'Sign-in failed. Please try again.' });
+  }
+});
+
+const googleAuthSchema = z.object({
+  idToken: z.string().min(20, 'Valid Google ID token is required').max(16_000),
+});
+
+clientRouter.post('/auth/google', authRateLimit(25), async (req, res) => {
+  const parsed = googleAuthSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid Google sign-in token.' });
+    return;
+  }
+
+  try {
+    const decoded = await adminFirebaseAuth.verifyIdToken(parsed.data.idToken);
+    if (!decoded.email) {
+      res.status(401).json({ error: 'Your Google account must have a verified email address.' });
+      return;
+    }
+
+    const emailLower = decoded.email.toLowerCase();
+    if (emailLower === ADMIN_EMAIL) {
+      res.status(403).json({ error: 'Staff accounts must sign in at the Admin portal (/admin).' });
+      return;
+    }
+
+    const nameParts = (decoded.name || '').trim().split(/\s+/).filter(Boolean);
+    const firstName = nameParts[0] || '';
+    const lastName = nameParts.slice(1).join(' ');
+
+    const existingRows = await db
+      .select()
+      .from(clientAccounts)
+      .where(eq(clientAccounts.email, emailLower))
+      .limit(1);
+
+    let accountRow;
+    if (existingRows.length > 0) {
+      const updatedRows = await updateReturning(
+        clientAccounts,
+        {
+          uid: decoded.uid,
+          firstName: existingRows[0].firstName || firstName,
+          lastName: existingRows[0].lastName || lastName,
+          updatedAt: new Date(),
+        },
+        eq(clientAccounts.id, existingRows[0].id)
+      );
+      accountRow = updatedRows[0] ?? existingRows[0];
+    } else {
+      accountRow = await insertReturning(clientAccounts, {
+        uid: decoded.uid,
+        email: emailLower,
+        firstName,
+        lastName,
+      });
+    }
+
+    const token = issueSessionToken('client', String(accountRow.id), accountRow.email);
+    res.json({
+      token,
+      user: {
+        id: accountRow.id,
+        email: accountRow.email,
+        firstName: accountRow.firstName,
+        lastName: accountRow.lastName,
+        phoneE164: accountRow.phoneE164,
+      },
+    });
+  } catch (error) {
+    console.error('Google Sign-In verification error:', error);
+    res.status(401).json({
+      error: 'Google Sign-In verification failed. Please try again or sign in with email and password.',
+    });
   }
 });
 
@@ -324,15 +398,12 @@ async function getOrInitClientApplication(clientId: number, clientUser: ClientAu
     initialForm.declarantFullName = fullName;
   }
 
-  const [created] = await db
-    .insert(masterApplications)
-    .values({
-      clientId,
-      status: 'draft',
-      formData: initialForm,
-      termsVersion: '2.0',
-    })
-    .returning();
+  const created = await insertReturning(masterApplications, {
+    clientId,
+    status: 'draft',
+    formData: initialForm,
+    termsVersion: '2.0',
+  });
 
   return {
     ...created,
@@ -543,26 +614,23 @@ clientRouter.post('/application/kyc', requireClientAuth, async (req: ClientAuthR
       return;
     }
 
-    const [inserted] = await db
-      .insert(kycAttachments)
-      .values({
-        applicationId: current.id,
-        documentType: parsed.data.documentType,
-        fileName: parsed.data.fileName.replace(/[^\w.\-() ]+/g, '_'),
-        mimeType: parsed.data.mimeType,
-        byteSize: buf.byteLength,
-        contentBase64: rawBase64,
-      })
-      .returning({
-        id: kycAttachments.id,
-        documentType: kycAttachments.documentType,
-        fileName: kycAttachments.fileName,
-        mimeType: kycAttachments.mimeType,
-        byteSize: kycAttachments.byteSize,
-        uploadedAt: kycAttachments.uploadedAt,
-      });
+    const insertedRow = await insertReturning(kycAttachments, {
+      applicationId: current.id,
+      documentType: parsed.data.documentType,
+      fileName: parsed.data.fileName.replace(/[^\w.\-() ]+/g, '_'),
+      mimeType: parsed.data.mimeType,
+      byteSize: buf.byteLength,
+      contentBase64: rawBase64,
+    });
 
-    res.status(201).json(inserted);
+    res.status(201).json({
+      id: insertedRow.id,
+      documentType: insertedRow.documentType,
+      fileName: insertedRow.fileName,
+      mimeType: insertedRow.mimeType,
+      byteSize: insertedRow.byteSize,
+      uploadedAt: insertedRow.uploadedAt,
+    });
   } catch (error) {
     console.error('KYC upload error:', error);
     res.status(500).json({ error: 'Failed to upload KYC document.' });
@@ -717,47 +785,44 @@ clientRouter.post('/site-orders', requireClientAuth, async (req: ClientAuthReque
     const shortCode = crypto.randomBytes(2).toString('hex').toUpperCase();
     const siteOrderNo = `SO-${new Date().getFullYear()}-${String(existingOrders.length + 1).padStart(2, '0')}-${shortCode}`;
 
-    const [created] = await db
-      .insert(siteOrders)
-      .values({
-        applicationId: current.id,
-        siteOrderNo,
-        status: 'pending_installation',
-        siteName: parsed.data.siteName,
-        physicalAddress: parsed.data.physicalAddress,
-        gpsCoordinates: parsed.data.gpsCoordinates,
-        district: parsed.data.district,
-        buildingName: parsed.data.buildingName,
-        floorRoom: parsed.data.floorRoom,
-        rackEquipmentRoom: parsed.data.rackEquipmentRoom,
-        powerSources: parsed.data.powerSources,
-        onsiteContact: parsed.data.onsiteContact,
-        landlordContact: parsed.data.landlordContact,
-        landlordConsent: parsed.data.landlordConsent,
-        landlordAcknowledged: parsed.data.landlordAcknowledged,
-        planCode: selectedPlan.code,
-        fairUsageThreshold: fairUsage,
-        monthlyFeeExclVat: baseMonthly.toFixed(2),
-        volumeTierLabel: `${tier.label} (${tier.discountPct}%)`,
-        volumeDiscountPct: tier.discountPct.toFixed(2),
-        discountedMonthlyFee: discountedMonthly.toFixed(2),
-        installationFee: parsed.data.installationFee.toFixed(2),
-        transportReturnKm: parsed.data.transportReturnKm.toFixed(2),
-        transportFee: transportFee.toFixed(2),
-        clientEquipmentTotal: clientEquipmentTotal.toFixed(2),
-        nonStandardWorkFee: parsed.data.nonStandardWorkFee.toFixed(2),
-        totalInitialInvoice: totalInitialInvoice.toFixed(2),
-        equipmentItems: parsed.data.equipmentItems,
-        siteTermType: parsed.data.siteTermType,
-        coTerminusOrderNo: parsed.data.coTerminusOrderNo,
-        coTerminusEndDate: parsed.data.coTerminusEndDate,
-        billingMode: parsed.data.billingMode,
-        costCentre: parsed.data.costCentre,
-        poNumber: parsed.data.poNumber,
-        specialConditions: parsed.data.specialConditions,
-        clientSignatory: parsed.data.clientSignatory,
-      })
-      .returning();
+    const created = await insertReturning(siteOrders, {
+      applicationId: current.id,
+      siteOrderNo,
+      status: 'pending_installation',
+      siteName: parsed.data.siteName,
+      physicalAddress: parsed.data.physicalAddress,
+      gpsCoordinates: parsed.data.gpsCoordinates,
+      district: parsed.data.district,
+      buildingName: parsed.data.buildingName,
+      floorRoom: parsed.data.floorRoom,
+      rackEquipmentRoom: parsed.data.rackEquipmentRoom,
+      powerSources: parsed.data.powerSources,
+      onsiteContact: parsed.data.onsiteContact,
+      landlordContact: parsed.data.landlordContact,
+      landlordConsent: parsed.data.landlordConsent,
+      landlordAcknowledged: parsed.data.landlordAcknowledged,
+      planCode: selectedPlan.code,
+      fairUsageThreshold: fairUsage,
+      monthlyFeeExclVat: baseMonthly.toFixed(2),
+      volumeTierLabel: `${tier.label} (${tier.discountPct}%)`,
+      volumeDiscountPct: tier.discountPct.toFixed(2),
+      discountedMonthlyFee: discountedMonthly.toFixed(2),
+      installationFee: parsed.data.installationFee.toFixed(2),
+      transportReturnKm: parsed.data.transportReturnKm.toFixed(2),
+      transportFee: transportFee.toFixed(2),
+      clientEquipmentTotal: clientEquipmentTotal.toFixed(2),
+      nonStandardWorkFee: parsed.data.nonStandardWorkFee.toFixed(2),
+      totalInitialInvoice: totalInitialInvoice.toFixed(2),
+      equipmentItems: parsed.data.equipmentItems,
+      siteTermType: parsed.data.siteTermType,
+      coTerminusOrderNo: parsed.data.coTerminusOrderNo,
+      coTerminusEndDate: parsed.data.coTerminusEndDate,
+      billingMode: parsed.data.billingMode,
+      costCentre: parsed.data.costCentre,
+      poNumber: parsed.data.poNumber,
+      specialConditions: parsed.data.specialConditions,
+      clientSignatory: parsed.data.clientSignatory,
+    });
 
     const companyName =
       String((current.formData as Record<string, unknown>).registeredName || '').trim() || req.clientUser!.email;
@@ -892,9 +957,9 @@ clientRouter.post('/installation-reports/:id/accept', requireClientAuth, async (
       return;
     }
 
-    const [updated] = await db
-      .update(installationReports)
-      .set({
+    const [updated] = await updateReturning(
+      installationReports,
+      {
         status: 'accepted',
         clientSatisfied: parsed.data.clientSatisfied,
         clientComments: parsed.data.clientComments,
@@ -904,9 +969,9 @@ clientRouter.post('/installation-reports/:id/accept', requireClientAuth, async (
           date: parsed.data.date,
         },
         updatedAt: new Date(),
-      })
-      .where(eq(installationReports.id, reportId))
-      .returning();
+      },
+      eq(installationReports.id, reportId)
+    );
 
     await dispatchNotificationEmail({
       eventType: 'installation_report_accepted',

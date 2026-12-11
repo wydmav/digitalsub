@@ -1,4 +1,4 @@
-import { db } from '../db/index.ts';
+import { db, insertReturning } from '../db/index.ts';
 import { rateCardConfig } from '../db/schema.ts';
 import {
   DEFAULT_AD_HOC_CHARGES,
@@ -28,21 +28,18 @@ export async function getOrCreateRateCard(): Promise<RateCardConfigData> {
           ? (row.volumeTiers as VolumeTier[])
           : DEFAULT_VOLUME_TIERS,
         updatedBy: row.updatedBy,
-        updatedAt: row.updatedAt.toISOString(),
+        updatedAt: new Date(row.updatedAt).toISOString(),
       };
     }
 
-    const [inserted] = await db
-      .insert(rateCardConfig)
-      .values({
-        version: '2.0',
-        effectiveFrom: '2026-11-01',
-        plans: DEFAULT_RATE_CARD_PLANS,
-        adHocCharges: DEFAULT_AD_HOC_CHARGES,
-        volumeTiers: DEFAULT_VOLUME_TIERS,
-        updatedBy: 'connect@tconnect.africa',
-      })
-      .returning();
+    const inserted = await insertReturning(rateCardConfig, {
+      version: '2.0',
+      effectiveFrom: '2026-11-01',
+      plans: DEFAULT_RATE_CARD_PLANS,
+      adHocCharges: DEFAULT_AD_HOC_CHARGES,
+      volumeTiers: DEFAULT_VOLUME_TIERS,
+      updatedBy: 'connect@tconnect.africa',
+    });
 
     return {
       id: inserted.id,
@@ -52,7 +49,7 @@ export async function getOrCreateRateCard(): Promise<RateCardConfigData> {
       adHocCharges: inserted.adHocCharges as AdHocCharges,
       volumeTiers: inserted.volumeTiers as VolumeTier[],
       updatedBy: inserted.updatedBy,
-      updatedAt: inserted.updatedAt.toISOString(),
+      updatedAt: new Date(inserted.updatedAt).toISOString(),
     };
   } catch (error) {
     console.error('Rate card DB error:', error);

@@ -5,3 +5,6 @@ import firebaseConfig from '../../firebase-applet-config.json';
 const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 export const firebaseAuth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
+googleAuthProvider.addScope('email');
+googleAuthProvider.addScope('profile');
+googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
