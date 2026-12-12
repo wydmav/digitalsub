@@ -1,10 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  getRedirectResult,
-  signInWithPopup,
-  signInWithRedirect,
-  signOut as firebaseSignOut,
-} from 'firebase/auth';
 import { ArrowRight, LogOut, ShieldCheck } from 'lucide-react';
 import { BrandMark } from '../components/BrandMark.tsx';
 import { MasterAgreementReader } from '../components/MasterAgreementReader.tsx';
@@ -13,7 +7,6 @@ import { ClientInstallationHandover } from '../components/client/ClientInstallat
 import { PartAApplicationForm } from '../components/client/PartAApplicationForm.tsx';
 import { SiteOrderBuilder } from '../components/client/SiteOrderBuilder.tsx';
 import { clientApi, getClientToken, setClientToken } from '../lib/api.ts';
-import { firebaseAuth, googleAuthProvider } from '../lib/firebase.ts';
 import { TCONNECT_ENTITY, formatMaloti } from '../shared/agreementContent.ts';
 import type {
   InstallationReportRecord,
@@ -59,22 +52,6 @@ function parseTabFromPath(pathname: string): WorkspaceTab | null {
       return 'terms';
     default:
       return null;
-  }
-}
-
-function formatGoogleAuthError(err: unknown): string {
-  const code = (err as { code?: string })?.code || '';
-  switch (code) {
-    case 'auth/popup-closed-by-user':
-      return 'Google Sign-In window was closed before completing sign-in.';
-    case 'auth/unauthorized-domain':
-      return `Google Sign-In is not yet authorised for "${window.location.hostname}". Add this domain in Firebase Console → Authentication → Settings → Authorized domains.`;
-    case 'auth/operation-not-allowed':
-      return 'Google Sign-In provider is disabled in Firebase Authentication settings.';
-    case 'auth/network-request-failed':
-      return 'Network error while contacting Google Sign-In. Check your connection or Content-Security-Policy settings.';
-    default:
-      return err instanceof Error ? err.message : 'Google Sign-In could not be completed.';
   }
 }
 
@@ -174,50 +151,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
-
-  const exchangeFirebaseIdToken = useCallback(
-    async (idToken: string) => {
-      const res = await clientApi.post<{ token: string; user: ClientUser }>('/auth/google', {
-        idToken,
-      });
-      // Immediately clear transient Firebase browser persistence so logout cannot auto-re-authenticate
-      try {
-        await firebaseSignOut(firebaseAuth);
-      } catch {
-        // Ignore transient cleanup failure
-      }
-      completeClientLogin(res.token, res.user);
-    },
-    [completeClientLogin]
-  );
-
-  // Handle Google Sign-In redirect fallback if popup was blocked by browser
-  useEffect(() => {
-    let active = true;
-    getRedirectResult(firebaseAuth)
-      .then(async (result) => {
-        if (!active || !result?.user) return;
-        setAuthLoading(true);
-        setAuthError(null);
-        try {
-          const idToken = await result.user.getIdToken();
-          await exchangeFirebaseIdToken(idToken);
-        } catch (err) {
-          setClientToken(null);
-          setAuthError(formatGoogleAuthError(err));
-        } finally {
-          if (active) setAuthLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (active && err) {
-          setAuthError(formatGoogleAuthError(err));
-        }
-      });
-    return () => {
-      active = false;
-    };
-  }, [exchangeFirebaseIdToken]);
 
   // Browser Back/Forward navigation + strict post-logout Back-button re-login guard
   useEffect(() => {
@@ -320,34 +253,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setAuthError(null);
-    setAuthNotice(null);
-    setAuthLoading(true);
-    try {
-      const result = await signInWithPopup(firebaseAuth, googleAuthProvider);
-      const idToken = await result.user.getIdToken();
-      await exchangeFirebaseIdToken(idToken);
-    } catch (err) {
-      const code = (err as { code?: string })?.code || '';
-      if (code === 'auth/popup-blocked' || code === 'auth/cancelled-popup-request') {
-        try {
-          await signInWithRedirect(firebaseAuth, googleAuthProvider);
-          return;
-        } catch (redirectErr) {
-          setClientToken(null);
-          setAuthError(formatGoogleAuthError(redirectErr));
-        }
-      } else {
-        setClientToken(null);
-        setAuthError(formatGoogleAuthError(err));
-      }
-    } finally {
-      setAuthLoading(false);
-    }
-  };
-
-  const handleSignOut = async () => {
+  const handleSignOut = () => {
     setClientToken(null);
     setUser(null);
     setApplication(null);
@@ -359,11 +265,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
     setAuthMode('login');
     setAuthError(null);
     setAuthNotice('You have signed out. Please sign in again to access your portal.');
-    try {
-      await firebaseSignOut(firebaseAuth);
-    } catch {
-      // Ignore if signed in via email/phone session
-    }
     // Replace current protected URL and push a fresh logged-out guard entry so clicking Back stays on Sign In
     window.history.replaceState({ loggedOut: true }, '', '/');
     window.history.pushState({ loggedOut: true }, '', '/');
@@ -573,24 +474,6 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
                     </button>
                   </form>
                 )}
-
-                <div className="relative py-1">
-                  <div className="absolute inset-0 flex items-center">
-                    <div className="w-full border-t border-[#D2D2D7]" />
-                  </div>
-                  <div className="relative flex justify-center text-xs">
-                    <span className="bg-[#F5F5F7] px-2.5 text-[#6E6E73]">or continue with</span>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={handleGoogleSignIn}
-                  disabled={authLoading}
-                  className="tc-btn-secondary w-full py-2.5 text-sm"
-                >
-                  Sign in with Google
-                </button>
 
                 <p className="text-[11px] leading-relaxed text-[#6E6E73] text-center">
                   All submissions are protected with isolated client storage and governed by the Data Protection Act, 2011 of Lesotho.

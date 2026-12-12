@@ -1,5 +1,6 @@
 import React from 'react';
 import tconnectLogo from '../assets/tconnect-logo-dark.png';
+import { TCONNECT_ENTITY } from '../shared/agreementContent.ts';
 
 interface BrandMarkProps {
   compact?: boolean;
@@ -8,6 +9,7 @@ interface BrandMarkProps {
 
 /**
  * Official T-Connect logo adapted for light surfaces (charcoal lettering + orange leaf).
+ * Clicking the logo opens the T-Connect website.
  */
 export const BrandMark: React.FC<BrandMarkProps> = ({ compact = false, onClick }) => {
   const image = (
@@ -35,8 +37,14 @@ export const BrandMark: React.FC<BrandMarkProps> = ({ compact = false, onClick }
   }
 
   return (
-    <div className="inline-flex items-center whitespace-nowrap shrink-0 py-1 select-none">
+    <a
+      href={TCONNECT_ENTITY.websiteUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      aria-label="Visit T-Connect website"
+      className="inline-flex items-center whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#EA580C]/40 rounded-md py-1 transition-opacity hover:opacity-80"
+    >
       {image}
-    </div>
+    </a>
   );
 };

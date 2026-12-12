@@ -79,13 +79,12 @@ interface OverviewStats {
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) => {
   const [authStatus, setAuthStatus] = useState<{
-    email: string;
     requiresInitialSetup: boolean;
     passwordLocked: boolean;
   } | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
 
-  const [emailInput, setEmailInput] = useState('connect@tconnect.africa');
+  const [emailInput, setEmailInput] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
@@ -141,10 +140,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       window.history.replaceState({ loggedOut: true }, '', '/admin');
     }
     adminApi
-      .get<{ email: string; requiresInitialSetup: boolean; passwordLocked: boolean }>('/auth/status')
+      .get<{ requiresInitialSetup: boolean; passwordLocked: boolean }>('/auth/status')
       .then((res) => {
         setAuthStatus(res);
-        setEmailInput(res.email);
       })
       .catch((err) => setAuthError(err instanceof Error ? err.message : 'Unable to reach admin server.'));
   }, []);
@@ -208,6 +206,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       setEditingSiteId(null);
       setPrintApp(null);
       setPreviewDoc(null);
+      setEmailInput('');
+      setPassword('');
+      setConfirmPassword('');
       setAuthNotice('You have signed out. Please sign in again to access the Admin Console.');
       if (window.location.pathname.startsWith('/admin/')) {
         window.history.replaceState({ loggedOut: true }, '', '/admin');
@@ -273,7 +274,8 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       });
       setAdminToken(res.token);
       setAuthenticated(true);
-      setAuthStatus({ email: 'connect@tconnect.africa', requiresInitialSetup: false, passwordLocked: true });
+      setAuthStatus({ requiresInitialSetup: false, passwordLocked: true });
+      setEmailInput('');
       setPassword('');
       setConfirmPassword('');
       navigateAdminSection('overview');
@@ -296,6 +298,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
       });
       setAdminToken(res.token);
       setAuthenticated(true);
+      setEmailInput('');
       setPassword('');
       navigateAdminSection('overview');
     } catch (err) {
@@ -317,6 +320,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
     setEditingSiteId(null);
     setPrintApp(null);
     setPreviewDoc(null);
+    setEmailInput('');
+    setPassword('');
+    setConfirmPassword('');
     setSection('overview');
     setAuthError(null);
     setAuthNotice('You have signed out. Please sign in again to access the Admin Console.');
@@ -435,13 +441,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
               </div>
               <h1 className="text-2xl font-semibold tracking-tight text-[#1D1D1F]">
                 {authStatus?.requiresInitialSetup
-                  ? 'Initialize Permanent Admin Password'
-                  : 'T-Connect Staff Administration'}
+                  ? 'Initialize Administrator Password'
+                  : 'Staff Portal'}
               </h1>
               <p className="text-sm leading-relaxed text-[#6E6E73]">
                 {authStatus?.requiresInitialSetup
-                  ? 'Set the permanent administrator password for connect@tconnect.africa. Once locked, this setup screen is permanently disabled.'
-                  : 'Isolated operations console for Master Agreements, Site Orders, and Schedule 4 handovers.'}
+                  ? 'Enter the authorised administrator email and choose a permanent password.'
+                  : 'Authorised staff access only.'}
               </p>
             </div>
 
@@ -465,12 +471,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
             ) : authStatus.requiresInitialSetup ? (
               <form onSubmit={handleClaimPassword} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#424245] mb-1.5">Administrator Account</label>
+                  <label className="block text-xs font-medium text-[#424245] mb-1.5">Administrator Email</label>
                   <input
                     type="email"
-                    readOnly
+                    required
                     value={emailInput}
-                    className="tc-input bg-[#F5F5F7] font-mono text-[#6E6E73]"
+                    onChange={(e) => setEmailInput(e.target.value)}
+                    placeholder="Enter administrator email"
+                    autoComplete="off"
+                    className="tc-input"
                   />
                 </div>
                 <div>
@@ -508,14 +517,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
             ) : (
               <form onSubmit={handleAdminLogin} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-medium text-[#424245] mb-1.5">Administrator Email</label>
+                  <label className="block text-xs font-medium text-[#424245] mb-1.5">Email</label>
                   <input
                     type="email"
                     required
                     value={emailInput}
                     onChange={(e) => setEmailInput(e.target.value)}
-                    autoComplete="username"
-                    className="tc-input font-mono"
+                    placeholder="Enter staff email"
+                    autoComplete="off"
+                    className="tc-input"
                   />
                 </div>
                 <div>
@@ -525,12 +535,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                     required
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
                     autoComplete="current-password"
                     className="tc-input"
                   />
                 </div>
                 <button type="submit" disabled={authBusy} className="tc-btn-primary w-full py-2.5">
-                  {authBusy ? 'Verifying…' : 'Sign In to Admin Console'}
+                  {authBusy ? 'Verifying…' : 'Sign In'}
                 </button>
               </form>
             )}

@@ -19,9 +19,13 @@ import {
 import { PHOTO_RECORD_SLOTS } from '../../shared/agreementContent.ts';
 import { createEmptyPartAFormData } from '../../shared/types.ts';
 import {
+  combineStoredRecipients,
   dispatchNotificationEmail,
   getActiveEmailProvider,
+  getActiveWhatsAppProvider,
   getOrCreateNotificationSettings,
+  normalizeWhatsAppNumber,
+  splitStoredRecipients,
 } from '../mailer.ts';
 import { getOrCreateRateCard } from '../rateCard.ts';
 import {
@@ -158,6 +162,7 @@ const rateCardUpdateSchema = z.object({
 
 const notificationSettingsUpdateSchema = z.object({
   recipients: z.array(z.string().trim().email('All recipients must be valid emails')).max(25),
+  whatsappRecipients: z.array(z.string().trim().min(7).max(32)).max(25).optional().default([]),
   notifyOnApplication: z.boolean(),
   notifyOnSiteOrder: z.boolean(),
   notifyOnInstallationSignoff: z.boolean(),
@@ -235,7 +240,6 @@ adminRouter.get('/auth/status', async (_req, res) => {
     const requiresInitialSetup = !envOverrideActive && !cred.passwordLocked && !cred.passwordHash;
 
     res.json({
-      email: ADMIN_EMAIL,
       requiresInitialSetup,
       passwordLocked: cred.passwordLocked || envOverrideActive,
     });
@@ -259,7 +263,7 @@ adminRouter.post('/auth/claim-password', authRateLimit(10), async (req, res) => 
   }
 
   if (parsed.data.email.toLowerCase() !== ADMIN_EMAIL) {
-    res.status(403).json({ error: `Only ${ADMIN_EMAIL} can be configured as the administrator account.` });
+    res.status(403).json({ error: 'Invalid administrator account.' });
     return;
   }
   if (parsed.data.password !== parsed.data.confirmPassword) {
@@ -899,13 +903,17 @@ adminRouter.get('/notifications', requireAdminAuth, async (_req, res) => {
       db.select().from(notificationLogs).orderBy(desc(notificationLogs.createdAt)).limit(50),
     ]);
 
+    const { emailRecipients, whatsappRecipients } = splitStoredRecipients(settings.recipients);
+
     res.json({
       settings: {
-        recipients: settings.recipients,
+        recipients: emailRecipients,
+        whatsappRecipients,
         notifyOnApplication: settings.notifyOnApplication,
         notifyOnSiteOrder: settings.notifyOnSiteOrder,
         notifyOnInstallationSignoff: settings.notifyOnInstallationSignoff,
         providerStatus: getActiveEmailProvider(),
+        whatsappProviderStatus: getActiveWhatsAppProvider(),
         updatedAt: new Date(settings.updatedAt).toISOString(),
       },
       logs,
@@ -923,14 +931,27 @@ adminRouter.put('/notifications', requireAdminAuth, async (req, res) => {
     return;
   }
 
+  // Validate every WhatsApp number before storing
+  const normalizedWhatsApp: string[] = [];
+  for (const rawPhone of parsed.data.whatsappRecipients) {
+    const normalized = normalizeWhatsAppNumber(rawPhone);
+    if (!normalized) {
+      res.status(400).json({
+        error: `Invalid WhatsApp phone number "${rawPhone}". Use Lesotho format (e.g. +26652017346 or 52017346).`,
+      });
+      return;
+    }
+    normalizedWhatsApp.push(normalized);
+  }
+
   try {
     const current = await getOrCreateNotificationSettings();
-    const uniqueRecipients = Array.from(new Set(parsed.data.recipients.map((e) => e.toLowerCase())));
+    const combinedRecipients = combineStoredRecipients(parsed.data.recipients, normalizedWhatsApp);
 
     const [updated] = await updateReturning(
       notificationSettings,
       {
-        recipients: uniqueRecipients,
+        recipients: combinedRecipients,
         notifyOnApplication: parsed.data.notifyOnApplication,
         notifyOnSiteOrder: parsed.data.notifyOnSiteOrder,
         notifyOnInstallationSignoff: parsed.data.notifyOnInstallationSignoff,
@@ -939,12 +960,16 @@ adminRouter.put('/notifications', requireAdminAuth, async (req, res) => {
       eq(notificationSettings.id, current.id)
     );
 
+    const split = splitStoredRecipients(updated.recipients);
+
     res.json({
-      recipients: updated.recipients,
+      recipients: split.emailRecipients,
+      whatsappRecipients: split.whatsappRecipients,
       notifyOnApplication: updated.notifyOnApplication,
       notifyOnSiteOrder: updated.notifyOnSiteOrder,
       notifyOnInstallationSignoff: updated.notifyOnInstallationSignoff,
       providerStatus: getActiveEmailProvider(),
+      whatsappProviderStatus: getActiveWhatsAppProvider(),
       updatedAt: new Date(updated.updatedAt).toISOString(),
     });
   } catch (error) {
@@ -957,11 +982,11 @@ adminRouter.post('/notifications/test', requireAdminAuth, async (_req, res) => {
   try {
     const result = await dispatchNotificationEmail({
       eventType: 'test_notification',
-      subject: 'T-Connect Portal — Test Email Notification',
+      subject: 'T-Connect Portal — Test Real-Time Alert',
       textBody:
-        'This is a verification email from the T-Connect Master Subscriber Platform v2.0. Submission alerts are routed to your configured recipients.',
+        'This is a verification alert from the T-Connect Master Subscriber Platform v2.0. Submission alerts are routed to your configured Microsoft 365 email and WhatsApp recipients.',
       htmlBody:
-        '<div style="font-family:-apple-system,sans-serif;color:#1d1d1f;"><h3>T-Connect Notification Verification</h3><p>This confirms your T-Connect Master Subscriber Platform notification workflow is connected.</p></div>',
+        '<div style="font-family:-apple-system,sans-serif;color:#1d1d1f;"><h3>T-Connect Notification Verification</h3><p>This confirms your T-Connect Master Subscriber Platform real-time notification workflow is connected.</p></div>',
       referenceId: 'TEST',
     });
     res.json(result);

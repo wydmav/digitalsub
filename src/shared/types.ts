@@ -274,10 +274,12 @@ export interface RateCardConfigData {
 
 export interface NotificationSettingsData {
   recipients: string[];
+  whatsappRecipients: string[];
   notifyOnApplication: boolean;
   notifyOnSiteOrder: boolean;
   notifyOnInstallationSignoff: boolean;
-  providerStatus: 'resend' | 'smtp' | 'log_only';
+  providerStatus: 'microsoft_graph' | 'smtp' | 'resend' | 'log_only';
+  whatsappProviderStatus: 'whatsapp_cloud' | 'twilio_whatsapp' | 'not_configured';
   updatedAt?: string;
 }
 

@@ -19,7 +19,6 @@ import {
   normalizeLesothoPhone,
 } from '../../shared/agreementContent.ts';
 import { createEmptyPartAFormData } from '../../shared/types.ts';
-import { adminFirebaseAuth } from '../../lib/firebase-admin.ts';
 import { dispatchNotificationEmail, escapeHtml } from '../mailer.ts';
 import { getOrCreateRateCard } from '../rateCard.ts';
 import {
@@ -253,81 +252,6 @@ clientRouter.post('/auth/login', authRateLimit(25), async (req, res) => {
   } catch (error) {
     console.error('Client login error:', error);
     res.status(500).json({ error: 'Sign-in failed. Please try again.' });
-  }
-});
-
-const googleAuthSchema = z.object({
-  idToken: z.string().min(20, 'Valid Google ID token is required').max(16_000),
-});
-
-clientRouter.post('/auth/google', authRateLimit(25), async (req, res) => {
-  const parsed = googleAuthSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Invalid Google sign-in token.' });
-    return;
-  }
-
-  try {
-    const decoded = await adminFirebaseAuth.verifyIdToken(parsed.data.idToken);
-    if (!decoded.email) {
-      res.status(401).json({ error: 'Your Google account must have a verified email address.' });
-      return;
-    }
-
-    const emailLower = decoded.email.toLowerCase();
-    if (emailLower === ADMIN_EMAIL) {
-      res.status(403).json({ error: 'Staff accounts must sign in at the Admin portal (/admin).' });
-      return;
-    }
-
-    const nameParts = (decoded.name || '').trim().split(/\s+/).filter(Boolean);
-    const firstName = nameParts[0] || '';
-    const lastName = nameParts.slice(1).join(' ');
-
-    const existingRows = await db
-      .select()
-      .from(clientAccounts)
-      .where(eq(clientAccounts.email, emailLower))
-      .limit(1);
-
-    let accountRow;
-    if (existingRows.length > 0) {
-      const updatedRows = await updateReturning(
-        clientAccounts,
-        {
-          uid: decoded.uid,
-          firstName: existingRows[0].firstName || firstName,
-          lastName: existingRows[0].lastName || lastName,
-          updatedAt: new Date(),
-        },
-        eq(clientAccounts.id, existingRows[0].id)
-      );
-      accountRow = updatedRows[0] ?? existingRows[0];
-    } else {
-      accountRow = await insertReturning(clientAccounts, {
-        uid: decoded.uid,
-        email: emailLower,
-        firstName,
-        lastName,
-      });
-    }
-
-    const token = issueSessionToken('client', String(accountRow.id), accountRow.email);
-    res.json({
-      token,
-      user: {
-        id: accountRow.id,
-        email: accountRow.email,
-        firstName: accountRow.firstName,
-        lastName: accountRow.lastName,
-        phoneE164: accountRow.phoneE164,
-      },
-    });
-  } catch (error) {
-    console.error('Google Sign-In verification error:', error);
-    res.status(401).json({
-      error: 'Google Sign-In verification failed. Please try again or sign in with email and password.',
-    });
   }
 });
 

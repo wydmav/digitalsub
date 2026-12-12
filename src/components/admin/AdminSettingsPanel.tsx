@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Mail, Plus, Save, Send, Trash2 } from 'lucide-react';
+import { Mail, MessageSquare, Plus, Save, Send, Trash2 } from 'lucide-react';
 import { adminApi } from '../../lib/api.ts';
 import type {
   NotificationLogItem,
@@ -22,6 +22,10 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
 }) => {
   const [recipients, setRecipients] = useState<string[]>(notificationSettings.recipients);
   const [newEmail, setNewEmail] = useState('');
+  const [whatsappRecipients, setWhatsappRecipients] = useState<string[]>(
+    notificationSettings.whatsappRecipients ?? []
+  );
+  const [newWhatsapp, setNewWhatsapp] = useState('');
   const [notifyApp, setNotifyApp] = useState(notificationSettings.notifyOnApplication);
   const [notifyOrder, setNotifyOrder] = useState(notificationSettings.notifyOnSiteOrder);
   const [notifyInstall, setNotifyInstall] = useState(notificationSettings.notifyOnInstallationSignoff);
@@ -44,6 +48,27 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
     setNewEmail('');
   };
 
+  const handleAddWhatsApp = () => {
+    const cleaned = newWhatsapp.trim().replace(/[\s\-()]/g, '');
+    if (!cleaned) return;
+    const normalized = /^[562]\d{7}$/.test(cleaned)
+      ? `+266${cleaned}`
+      : /^266\d{8}$/.test(cleaned)
+        ? `+${cleaned}`
+        : cleaned.startsWith('+')
+          ? cleaned
+          : `+${cleaned}`;
+    if (!/^\+\d{8,15}$/.test(normalized)) {
+      setError('Enter a valid WhatsApp number (e.g. +26652017346 or 52017346).');
+      return;
+    }
+    setError(null);
+    if (!whatsappRecipients.includes(normalized)) {
+      setWhatsappRecipients((prev) => [...prev, normalized]);
+    }
+    setNewWhatsapp('');
+  };
+
   const handleSaveNotifications = async () => {
     setBusy(true);
     setError(null);
@@ -51,12 +76,13 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
     try {
       await adminApi.put('/notifications', {
         recipients,
+        whatsappRecipients,
         notifyOnApplication: notifyApp,
         notifyOnSiteOrder: notifyOrder,
         notifyOnInstallationSignoff: notifyInstall,
       });
       await onRefresh();
-      setStatus('Notification recipients and triggers saved.');
+      setStatus('Email and WhatsApp notification recipients saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save notification settings.');
     } finally {
@@ -64,26 +90,35 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
     }
   };
 
-  const handleTestEmail = async () => {
+  const handleTestNotification = async () => {
     setBusy(true);
     setError(null);
     setStatus(null);
     try {
-      const res = await adminApi.post<{ status: string; provider: string; error?: string }>(
-        '/notifications/test',
-        {}
-      );
+      const res = await adminApi.post<{
+        status: string;
+        provider: string;
+        error?: string;
+        whatsapp?: { status: string; provider: string; recipients: string[]; error?: string };
+      }>('/notifications/test', {});
       await onRefresh();
+
+      const parts: string[] = [];
       if (res.status === 'sent') {
-        setStatus(`Test notification sent via ${res.provider}.`);
+        parts.push(`Email sent via ${res.provider}`);
       } else {
-        setStatus(
-          res.error ||
-            'Notification logged. Add RESEND_API_KEY or SMTP_* secrets in server Settings to send live emails.'
-        );
+        parts.push(`Email: ${res.error || res.status.replace(/_/g, ' ')}`);
       }
+      if (res.whatsapp && res.whatsapp.recipients.length > 0) {
+        if (res.whatsapp.status === 'sent') {
+          parts.push(`WhatsApp sent via ${res.whatsapp.provider}`);
+        } else {
+          parts.push(`WhatsApp: ${res.whatsapp.error || res.whatsapp.status.replace(/_/g, ' ')}`);
+        }
+      }
+      setStatus(parts.join(' · '));
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Test email failed.');
+      setError(err instanceof Error ? err.message : 'Test notification failed.');
     } finally {
       setBusy(false);
     }
@@ -123,19 +158,24 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
         </div>
       )}
 
-      {/* Email Notification Routing */}
+      {/* Real-Time Email (Microsoft 365) & WhatsApp Notifications */}
       <section className="space-y-5">
         <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#E5E5EA] pb-4">
           <div>
             <p className="text-xs text-[#6E6E73]">
-              Active Mailer: <span className="font-mono font-medium text-[#1D1D1F]">{notificationSettings.providerStatus}</span>
+              Email: <span className="font-mono font-medium text-[#1D1D1F]">{notificationSettings.providerStatus}</span>
+              {' · '}
+              WhatsApp:{' '}
+              <span className="font-mono font-medium text-[#1D1D1F]">
+                {notificationSettings.whatsappProviderStatus ?? 'not_configured'}
+              </span>
             </p>
-            <h2 className="mt-1 text-xl font-semibold text-[#1D1D1F]">Submission Email Notifications</h2>
+            <h2 className="mt-1 text-xl font-semibold text-[#1D1D1F]">Real-Time Email &amp; WhatsApp Alerts</h2>
           </div>
           <div className="flex items-center gap-2">
-            <button type="button" onClick={handleTestEmail} disabled={busy} className="tc-btn-secondary text-xs py-2">
+            <button type="button" onClick={handleTestNotification} disabled={busy} className="tc-btn-secondary text-xs py-2">
               <Send className="h-3.5 w-3.5" />
-              Send Test Email
+              Send Test Alert
             </button>
             <button type="button" onClick={handleSaveNotifications} disabled={busy} className="tc-btn-primary text-xs py-2">
               <Save className="h-3.5 w-3.5" />
@@ -144,9 +184,9 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <div className="rounded-xl border border-[#E5E5EA] p-5 space-y-4">
-            <h3 className="text-sm font-semibold text-[#1D1D1F]">Recipient Email Addresses</h3>
+            <h3 className="text-sm font-semibold text-[#1D1D1F]">Email Recipients (Microsoft 365)</h3>
             <div className="flex gap-2">
               <input
                 type="email"
@@ -158,7 +198,7 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
                     handleAddRecipient();
                   }
                 }}
-                placeholder="name@tconnect.africa"
+                placeholder="connect@tconnect.africa"
                 className="tc-input flex-1"
               />
               <button type="button" onClick={handleAddRecipient} className="tc-btn-secondary text-xs">
@@ -168,21 +208,70 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
             </div>
 
             <div className="divide-y divide-[#E5E5EA] rounded-lg border border-[#E5E5EA]">
-              {recipients.map((addr) => (
-                <div key={addr} className="flex items-center justify-between px-3.5 py-2.5 text-sm">
-                  <span className="inline-flex items-center gap-2 text-[#1D1D1F]">
-                    <Mail className="h-3.5 w-3.5 text-[#6E6E73]" />
-                    {addr}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setRecipients((prev) => prev.filter((r) => r !== addr))}
-                    className="text-[#6E6E73] hover:text-[#B91C1C]"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+              {recipients.length === 0 ? (
+                <p className="px-3.5 py-2.5 text-xs text-[#6E6E73]">No email recipients added.</p>
+              ) : (
+                recipients.map((addr) => (
+                  <div key={addr} className="flex items-center justify-between px-3.5 py-2.5 text-sm">
+                    <span className="inline-flex items-center gap-2 text-[#1D1D1F] truncate">
+                      <Mail className="h-3.5 w-3.5 text-[#6E6E73] shrink-0" />
+                      <span className="truncate">{addr}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRecipients((prev) => prev.filter((r) => r !== addr))}
+                      className="text-[#6E6E73] hover:text-[#B91C1C]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#E5E5EA] p-5 space-y-4">
+            <h3 className="text-sm font-semibold text-[#1D1D1F]">WhatsApp Alert Numbers</h3>
+            <div className="flex gap-2">
+              <input
+                type="tel"
+                value={newWhatsapp}
+                onChange={(e) => setNewWhatsapp(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddWhatsApp();
+                  }
+                }}
+                placeholder="+26652017346"
+                className="tc-input flex-1 font-mono"
+              />
+              <button type="button" onClick={handleAddWhatsApp} className="tc-btn-secondary text-xs">
+                <Plus className="h-3.5 w-3.5" />
+                Add
+              </button>
+            </div>
+
+            <div className="divide-y divide-[#E5E5EA] rounded-lg border border-[#E5E5EA]">
+              {whatsappRecipients.length === 0 ? (
+                <p className="px-3.5 py-2.5 text-xs text-[#6E6E73]">No WhatsApp numbers added yet.</p>
+              ) : (
+                whatsappRecipients.map((phone) => (
+                  <div key={phone} className="flex items-center justify-between px-3.5 py-2.5 text-sm">
+                    <span className="inline-flex items-center gap-2 font-mono text-xs text-[#1D1D1F]">
+                      <MessageSquare className="h-3.5 w-3.5 text-[#15803D] shrink-0" />
+                      {phone}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setWhatsappRecipients((prev) => prev.filter((p) => p !== phone))}
+                      className="text-[#6E6E73] hover:text-[#B91C1C]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
             </div>
           </div>
 
@@ -203,8 +292,9 @@ export const AdminSettingsPanel: React.FC<AdminSettingsPanelProps> = ({
               </label>
             </div>
             <p className="text-xs leading-relaxed text-[#6E6E73] pt-2 border-t border-[#E5E5EA]">
-              Configure either <span className="font-mono">RESEND_API_KEY</span> or <span className="font-mono">SMTP_HOST / SMTP_USER / SMTP_PASS</span> in
-              server secrets for live outbound delivery. All triggers are recorded in the log below.
+              Configure Microsoft 365 (<span className="font-mono">MS_GRAPH_*</span> or <span className="font-mono">SMTP_*</span>) and
+              WhatsApp (<span className="font-mono">WHATSAPP_*</span> or <span className="font-mono">TWILIO_*</span>) in your server{' '}
+              <span className="font-mono">.env</span>. Alerts fire 24/7 even when the portal is closed.
             </p>
           </div>
         </div>
