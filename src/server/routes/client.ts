@@ -14,12 +14,19 @@ import {
 } from '../../db/schema.ts';
 import {
   buildTermsSnapshotText,
+  calculateVatBreakdown,
   calculateVolumeTier,
+  formatContractTermLabel,
   formatMaloti,
   normalizeLesothoPhone,
 } from '../../shared/agreementContent.ts';
 import { createEmptyPartAFormData } from '../../shared/types.ts';
-import { dispatchNotificationEmail, escapeHtml } from '../mailer.ts';
+import {
+  buildTConnectEmailHtml,
+  dispatchClientConfirmationEmail,
+  dispatchNotificationEmail,
+  getPublicAppUrl,
+} from '../mailer.ts';
 import { getOrCreateRateCard } from '../rateCard.ts';
 import {
   ADMIN_EMAIL,
@@ -77,7 +84,7 @@ const siteOrderCreateSchema = z.object({
   buildingName: z.string().trim().max(140).optional().default(''),
   floorRoom: z.string().trim().max(120).optional().default(''),
   rackEquipmentRoom: z.string().trim().max(120).optional().default(''),
-  powerSources: z.array(z.string().max(40)).max(10).optional().default([]),
+  powerSources: z.array(z.string().max(80)).max(10).optional().default([]),
   onsiteContact: z.object({
     name: z.string().trim().min(1, 'On-site contact name is required').max(120),
     telephone: z.string().trim().max(60).optional().default(''),
@@ -110,7 +117,15 @@ const siteOrderCreateSchema = z.object({
     .max(20)
     .optional()
     .default([]),
-  siteTermType: z.enum(['standard_36', 'co_terminus']),
+  siteTermType: z
+    .string()
+    .trim()
+    .refine(
+      (val) =>
+        ['term_6', 'term_12', 'term_24', 'standard_36', 'co_terminus'].includes(val) ||
+        /^custom_([1-9]|[1-9]\d|1[01]\d|120)$/.test(val),
+      'Invalid contract term selected'
+    ),
   coTerminusOrderNo: z.string().trim().max(80).optional().default(''),
   coTerminusEndDate: z.string().trim().max(40).optional().default(''),
   billingMode: z.enum(['consolidated', 'separate']),
@@ -479,39 +494,114 @@ clientRouter.post('/application/submit', requireClientAuth, async (req: ClientAu
       }
     }
 
-    // Dispatch email notification to configured T-Connect recipients
-    const subject = `New Master Subscriber Application — ${registeredName} (${accountNumber})`;
-    const textBody = [
+    // Gather KYC upload count & contact details for staff + client notifications
+    const kycRows = await db
+      .select({ id: kycAttachments.id })
+      .from(kycAttachments)
+      .where(eq(kycAttachments.applicationId, current.id));
+    const kycCount = kycRows.length;
+
+    const appUrl = getPublicAppUrl();
+    const adminUrl = `${appUrl}/admin`;
+    const primaryContactPhone =
+      String(mergedForm.primaryContactPhone || '').trim() || req.clientUser!.phoneE164 || 'Not provided';
+    const primaryContactEmail = String(mergedForm.primaryContactEmail || '').trim();
+    const submittedDateDisplay = now.toISOString().split('T')[0];
+
+    const staffSubject = `New Master Subscriber Application — ${registeredName} (${accountNumber})`;
+    const staffTextBody = [
       `A new T-Connect Master Subscriber Agreement (Part A) has been signed and submitted.`,
       '',
       `Client: ${registeredName}`,
       `Account No: ${accountNumber}`,
       `Signatory: ${declarantFullName}`,
-      `Submitted by: ${req.clientUser!.email}`,
-      `Date: ${now.toISOString()}`,
+      `Email: ${req.clientUser!.email}`,
+      `Phone: ${primaryContactPhone}`,
+      `KYC Files Uploaded: ${kycCount}`,
+      `Date: ${submittedDateDisplay}`,
       '',
-      `Log in to the T-Connect Admin Portal (/admin) to review KYC documents and countersign.`,
+      `Review & countersign: ${adminUrl}`,
     ].join('\n');
-    const htmlBody = `
-      <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #1d1d1f; max-width: 600px;">
-        <h2 style="margin: 0 0 12px;">New Master Subscriber Application</h2>
-        <p style="color: #6e6e73; margin: 0 0 16px;">A client has digitally signed and submitted Part A of the T-Connect Master Subscriber Agreement v2.0.</p>
-        <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-          <tr><td style="padding: 8px 0; color: #6e6e73;">Registered Name</td><td style="padding: 8px 0; font-weight: 600;">${escapeHtml(registeredName)}</td></tr>
-          <tr><td style="padding: 8px 0; color: #6e6e73;">Account Reference</td><td style="padding: 8px 0; font-family: monospace;">${escapeHtml(accountNumber)}</td></tr>
-          <tr><td style="padding: 8px 0; color: #6e6e73;">Signatory</td><td style="padding: 8px 0;">${escapeHtml(declarantFullName)}</td></tr>
-          <tr><td style="padding: 8px 0; color: #6e6e73;">Account Email</td><td style="padding: 8px 0;">${escapeHtml(req.clientUser!.email)}</td></tr>
-        </table>
-      </div>
-    `;
 
-    await dispatchNotificationEmail({
-      eventType: 'account_application_submitted',
-      subject,
-      textBody,
-      htmlBody,
-      referenceId: accountNumber,
+    const staffHtmlBody = buildTConnectEmailHtml({
+      eyebrow: 'Staff Operations Alert',
+      title: 'New Master Subscriber Application',
+      intro:
+        'A client has digitally signed and submitted Part A of the T-Connect Master Subscriber Agreement v2.0. Review their KYC attachments and countersign in the Staff Portal.',
+      rows: [
+        { label: 'Registered Name', value: registeredName, strong: true },
+        { label: 'Account Reference', value: accountNumber, mono: true, strong: true },
+        { label: 'Authorised Signatory', value: declarantFullName },
+        { label: 'Account Email', value: req.clientUser!.email },
+        { label: 'Contact Phone', value: primaryContactPhone, mono: true },
+        { label: 'KYC Uploads Attached', value: `${kycCount} file${kycCount === 1 ? '' : 's'}` },
+        { label: 'Submitted Date', value: submittedDateDisplay, mono: true },
+      ],
+      ctaLabel: 'Open Staff Portal',
+      ctaUrl: adminUrl,
     });
+
+    const clientGreetingName =
+      req.clientUser!.firstName || declarantFullName.split(/\s+/)[0] || 'Valued Client';
+    const clientRecipients = [req.clientUser!.email, ...(primaryContactEmail ? [primaryContactEmail] : [])];
+    const clientSubject = `Application Received — ${accountNumber} (${registeredName})`;
+    const clientTextBody = [
+      `Dear ${clientGreetingName},`,
+      '',
+      `Thank you for submitting your T-Connect Business Internet Master Subscriber Application for ${registeredName}.`,
+      '',
+      `Account Reference: ${accountNumber}`,
+      `Company: ${registeredName}`,
+      `Signatory: ${declarantFullName}`,
+      `KYC Documents Attached: ${kycCount}`,
+      `Date Submitted: ${submittedDateDisplay}`,
+      '',
+      `What Happens Next:`,
+      `1. Our compliance and onboarding team will review your application and KYC documents.`,
+      `2. Once approved and countersigned by T-Connect, you will receive an email confirmation and can download your signed Master Agreement from the portal.`,
+      `3. You can also submit Annexure A Site Orders for your branches directly from the portal.`,
+      '',
+      `Open Client Portal: ${appUrl}`,
+    ].join('\n');
+
+    const clientHtmlBody = buildTConnectEmailHtml({
+      eyebrow: 'Application Received',
+      title: `We've received your application`,
+      intro: `Dear ${clientGreetingName}, thank you for submitting your T-Connect Business Internet Master Subscriber Application for ${registeredName}. Your reference details are below.`,
+      rows: [
+        { label: 'Account Reference', value: accountNumber, mono: true, strong: true },
+        { label: 'Registered Entity', value: registeredName, strong: true },
+        { label: 'Authorised Signatory', value: declarantFullName },
+        { label: 'KYC Documents Attached', value: `${kycCount} file${kycCount === 1 ? '' : 's'}` },
+        { label: 'Date Submitted', value: submittedDateDisplay, mono: true },
+      ],
+      nextSteps: [
+        'Our onboarding team will review your company details and uploaded KYC documents.',
+        'Once approved and countersigned by T-Connect, we will email you so you can download your executed Master Agreement.',
+        'You may submit Annexure A Site Orders for each office or branch directly inside the Client Portal.',
+      ],
+      ctaLabel: 'Open Client Portal',
+      ctaUrl: appUrl,
+      footnote: 'Need assistance? Reply to this email or contact connect@tconnect.africa.',
+    });
+
+    await Promise.all([
+      dispatchNotificationEmail({
+        eventType: 'account_application_submitted',
+        subject: staffSubject,
+        textBody: staffTextBody,
+        htmlBody: staffHtmlBody,
+        referenceId: accountNumber,
+      }),
+      dispatchClientConfirmationEmail({
+        eventType: 'client_application_confirmation',
+        to: clientRecipients,
+        subject: clientSubject,
+        textBody: clientTextBody,
+        htmlBody: clientHtmlBody,
+        referenceId: accountNumber,
+      }),
+    ]);
 
     const updated = await getOrInitClientApplication(req.clientUser!.id, req.clientUser);
     res.json(updated);
@@ -748,38 +838,138 @@ clientRouter.post('/site-orders', requireClientAuth, async (req: ClientAuthReque
       clientSignatory: parsed.data.clientSignatory,
     });
 
-    const companyName =
-      String((current.formData as Record<string, unknown>).registeredName || '').trim() || req.clientUser!.email;
+    const appFormData = current.formData as Record<string, unknown>;
+    const companyName = String(appFormData.registeredName || '').trim() || req.clientUser!.email;
+    const onsiteContact = (parsed.data.onsiteContact || {}) as { phone?: string; email?: string };
+    const clientPhone =
+      String(onsiteContact.phone || '').trim() ||
+      String(appFormData.primaryContactPhone || '').trim() ||
+      req.clientUser!.phoneE164 ||
+      'Not provided';
+    const siteContactEmail = String(onsiteContact.email || '').trim();
+    const appUrl = getPublicAppUrl();
+    const adminUrl = `${appUrl}/admin`;
+    const planLabel = `${selectedPlan.name} (${selectedPlan.code})`;
+    const monthlyVat = calculateVatBreakdown(discountedMonthly);
+    const initialVat = calculateVatBreakdown(totalInitialInvoice);
+    const contractTermDisplay = formatContractTermLabel(parsed.data.siteTermType);
+    const monthlyRateDisplay = selectedPlan.isCustom
+      ? 'Custom quote (per Site Order)'
+      : `${formatMaloti(monthlyVat.inclVat)} / month incl. 15% VAT (${formatMaloti(discountedMonthly)} excl. VAT${
+          tier.discountPct > 0 ? ` · ${tier.discountPct}% multi-site discount` : ''
+        })`;
 
-    await dispatchNotificationEmail({
-      eventType: 'site_order_submitted',
-      subject: `New Site Order ${siteOrderNo} — ${parsed.data.siteName} (${companyName})`,
-      textBody: [
-        `A new Annexure A Site Order Form has been signed and submitted.`,
-        '',
-        `Site Order No: ${siteOrderNo}`,
-        `Client: ${companyName}`,
-        `Site Name: ${parsed.data.siteName}`,
-        `District: ${parsed.data.district}`,
-        `Plan: ${selectedPlan.code} (${formatMaloti(discountedMonthly)}/mo excl. VAT)`,
-        `Initial Invoice Estimate: ${formatMaloti(totalInitialInvoice)}`,
-        `Signed by: ${parsed.data.clientSignatory.fullName} (${parsed.data.clientSignatory.position})`,
-      ].join('\n'),
-      htmlBody: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #1d1d1f; max-width: 600px;">
-          <h2 style="margin: 0 0 12px;">New Site Order Submitted</h2>
-          <p style="color: #6e6e73; margin: 0 0 16px;">Annexure A — Site Order Form concluded under the Master Subscriber Agreement v2.0.</p>
-          <table style="width: 100%; border-collapse: collapse; font-size: 14px;">
-            <tr><td style="padding: 8px 0; color: #6e6e73;">Site Order No</td><td style="padding: 8px 0; font-family: monospace; font-weight: 600;">${escapeHtml(siteOrderNo)}</td></tr>
-            <tr><td style="padding: 8px 0; color: #6e6e73;">Client</td><td style="padding: 8px 0;">${escapeHtml(companyName)}</td></tr>
-            <tr><td style="padding: 8px 0; color: #6e6e73;">Site</td><td style="padding: 8px 0;">${escapeHtml(parsed.data.siteName)} (${escapeHtml(parsed.data.district)})</td></tr>
-            <tr><td style="padding: 8px 0; color: #6e6e73;">Plan & Monthly Fee</td><td style="padding: 8px 0;">${escapeHtml(selectedPlan.code)} · ${escapeHtml(formatMaloti(discountedMonthly))} excl. VAT</td></tr>
-            <tr><td style="padding: 8px 0; color: #6e6e73;">Initial Invoice</td><td style="padding: 8px 0; font-family: monospace;">${escapeHtml(formatMaloti(totalInitialInvoice))}</td></tr>
-          </table>
-        </div>
-      `,
-      referenceId: siteOrderNo,
+    const staffOrderSubject = `New Site Order ${siteOrderNo} — ${parsed.data.siteName} (${companyName})`;
+    const staffOrderText = [
+      `A new Annexure A Site Order Form has been signed and submitted.`,
+      '',
+      `Site Order No: ${siteOrderNo}`,
+      `Client: ${companyName}`,
+      `Site Name: ${parsed.data.siteName}`,
+      `District: ${parsed.data.district}`,
+      `Address: ${parsed.data.physicalAddress || 'Not specified'}`,
+      `Plan: ${planLabel}`,
+      `Contract Term: ${contractTermDisplay}`,
+      `Monthly Rate: ${monthlyRateDisplay}`,
+      `Initial Invoice Estimate (incl. 15% VAT): ${formatMaloti(initialVat.inclVat)}`,
+      `Contact Phone: ${clientPhone}`,
+      `Signed by: ${parsed.data.clientSignatory.fullName} (${parsed.data.clientSignatory.position})`,
+      '',
+      `Open Staff Portal: ${adminUrl}`,
+    ].join('\n');
+
+    const staffOrderHtml = buildTConnectEmailHtml({
+      eyebrow: 'Staff Operations Alert',
+      title: `New Site Order — ${siteOrderNo}`,
+      intro:
+        'A client has signed and submitted a new Annexure A Site Order Form under the Master Subscriber Agreement v2.0.',
+      rows: [
+        { label: 'Site Order No', value: siteOrderNo, mono: true, strong: true },
+        { label: 'Client Entity', value: companyName, strong: true },
+        { label: 'Site Name & District', value: `${parsed.data.siteName} (${parsed.data.district})` },
+        { label: 'Physical Address', value: parsed.data.physicalAddress || 'Not specified' },
+        { label: 'Selected Plan', value: planLabel },
+        { label: 'Contract Term', value: contractTermDisplay },
+        { label: 'Monthly Fee', value: monthlyRateDisplay },
+        { label: 'Initial Invoice (Incl. 15% VAT)', value: formatMaloti(initialVat.inclVat), mono: true, strong: true },
+        { label: 'Site / Client Phone', value: clientPhone, mono: true },
+        {
+          label: 'Signed By',
+          value: `${parsed.data.clientSignatory.fullName} (${parsed.data.clientSignatory.position})`,
+        },
+      ],
+      ctaLabel: 'Open Staff Portal',
+      ctaUrl: adminUrl,
     });
+
+    const clientGreetingName =
+      req.clientUser!.firstName || parsed.data.clientSignatory.fullName.split(/\s+/)[0] || 'Valued Client';
+    const orderClientRecipients = [
+      req.clientUser!.email,
+      ...(siteContactEmail ? [siteContactEmail] : []),
+    ];
+    const clientOrderSubject = `Site Order Confirmed — ${siteOrderNo} (${parsed.data.siteName})`;
+    const clientOrderText = [
+      `Dear ${clientGreetingName},`,
+      '',
+      `Your Annexure A Site Order for ${parsed.data.siteName} has been received by T-Connect.`,
+      '',
+      `Site Order No: ${siteOrderNo}`,
+      `Client: ${companyName}`,
+      `Site: ${parsed.data.siteName} (${parsed.data.district})`,
+      `Plan: ${planLabel}`,
+      `Contract Term: ${contractTermDisplay}`,
+      `Monthly Rate: ${monthlyRateDisplay}`,
+      `Initial Invoice Estimate (incl. 15% VAT): ${formatMaloti(initialVat.inclVat)}`,
+      '',
+      `What Happens Next:`,
+      `1. Our operations team will review your site requirements and confirm hardware availability.`,
+      `2. We will contact you to schedule installation at ${parsed.data.siteName}.`,
+      `3. After installation, you will receive a Schedule 4 Handover Report in the portal for digital sign-off.`,
+      '',
+      `Track your sites in the Client Portal: ${appUrl}`,
+    ].join('\n');
+
+    const clientOrderHtml = buildTConnectEmailHtml({
+      eyebrow: 'Site Order Confirmed',
+      title: `Site Order Received — ${siteOrderNo}`,
+      intro: `Dear ${clientGreetingName}, thank you for submitting your Annexure A Site Order for ${parsed.data.siteName}. Here is a summary for your records.`,
+      rows: [
+        { label: 'Site Order No', value: siteOrderNo, mono: true, strong: true },
+        { label: 'Client Entity', value: companyName, strong: true },
+        { label: 'Site Name & District', value: `${parsed.data.siteName} (${parsed.data.district})` },
+        { label: 'Selected Plan', value: planLabel },
+        { label: 'Contract Term', value: contractTermDisplay },
+        { label: 'Monthly Fee', value: monthlyRateDisplay },
+        { label: 'Initial Invoice (Incl. 15% VAT)', value: formatMaloti(initialVat.inclVat), mono: true, strong: true },
+      ],
+      nextSteps: [
+        'Our provisioning team will review your site details and confirm equipment allocation.',
+        `Our installations team will reach out to schedule on-site deployment at ${parsed.data.siteName}.`,
+        'Once installed, your Schedule 4 Handover Report will be available in the portal for sign-off.',
+      ],
+      ctaLabel: 'View Site Register',
+      ctaUrl: `${appUrl}/portal/register`,
+      footnote: 'Questions about your installation? Reply to this email or contact connect@tconnect.africa.',
+    });
+
+    await Promise.all([
+      dispatchNotificationEmail({
+        eventType: 'site_order_submitted',
+        subject: staffOrderSubject,
+        textBody: staffOrderText,
+        htmlBody: staffOrderHtml,
+        referenceId: siteOrderNo,
+      }),
+      dispatchClientConfirmationEmail({
+        eventType: 'client_site_order_confirmation',
+        to: orderClientRecipients,
+        subject: clientOrderSubject,
+        textBody: clientOrderText,
+        htmlBody: clientOrderHtml,
+        referenceId: siteOrderNo,
+      }),
+    ]);
 
     res.status(201).json(created);
   } catch (error) {
@@ -800,8 +990,10 @@ clientRouter.get('/installation-reports', requireClientAuth, async (req: ClientA
         report: installationReports,
         siteOrderNo: siteOrders.siteOrderNo,
         siteName: siteOrders.siteName,
+        district: siteOrders.district,
         physicalAddress: siteOrders.physicalAddress,
         gpsCoordinates: siteOrders.gpsCoordinates,
+        onsiteContact: siteOrders.onsiteContact,
         planCode: siteOrders.planCode,
       })
       .from(installationReports)
@@ -834,8 +1026,10 @@ clientRouter.get('/installation-reports', requireClientAuth, async (req: ClientA
             ...r.report,
             siteOrderNo: r.siteOrderNo,
             siteName: r.siteName,
+            district: r.district,
             physicalAddress: r.physicalAddress,
             gpsCoordinates: r.gpsCoordinates,
+            onsiteContact: r.onsiteContact,
             planCode: r.planCode,
             photos,
           };
@@ -897,6 +1091,7 @@ clientRouter.post('/installation-reports/:id/accept', requireClientAuth, async (
       eq(installationReports.id, reportId)
     );
 
+    const adminUrl = `${getPublicAppUrl()}/admin`;
     await dispatchNotificationEmail({
       eventType: 'installation_report_accepted',
       subject: `Schedule 4 Handover Signed — ${row.siteName} (${row.siteOrderNo})`,
@@ -908,17 +1103,28 @@ clientRouter.post('/installation-reports/:id/accept', requireClientAuth, async (
         `Client Satisfied: ${parsed.data.clientSatisfied ? 'Yes' : 'No'}`,
         `Signed by: ${parsed.data.nameTitle} on ${parsed.data.date}`,
         parsed.data.clientComments ? `Comments: ${parsed.data.clientComments}` : '',
+        '',
+        `Open Staff Portal: ${adminUrl}`,
       ]
         .filter(Boolean)
         .join('\n'),
-      htmlBody: `
-        <div style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; color: #1d1d1f; max-width: 600px;">
-          <h2 style="margin: 0 0 12px;">Schedule 4 Handover Signed</h2>
-          <p style="color: #6e6e73;">Site <strong>${escapeHtml(row.siteName)}</strong> (${escapeHtml(row.siteOrderNo)}) has been signed by ${escapeHtml(parsed.data.nameTitle)}.</p>
-          <p>Satisfied with installation: <strong>${parsed.data.clientSatisfied ? 'Yes' : 'No'}</strong></p>
-          ${parsed.data.clientComments ? `<p>Comments: ${escapeHtml(parsed.data.clientComments)}</p>` : ''}
-        </div>
-      `,
+      htmlBody: buildTConnectEmailHtml({
+        eyebrow: 'Staff Operations Alert',
+        title: `Schedule 4 Handover Signed`,
+        intro: `The Client Representative has digitally counter-signed the Installation & Acceptance Report for ${row.siteName}.`,
+        rows: [
+          { label: 'Site Order No', value: row.siteOrderNo, mono: true, strong: true },
+          { label: 'Site Name', value: row.siteName, strong: true },
+          { label: 'Client Representative', value: parsed.data.nameTitle },
+          { label: 'Signed Date', value: parsed.data.date, mono: true },
+          { label: 'Client Satisfied', value: parsed.data.clientSatisfied ? 'Yes' : 'No', strong: true },
+          ...(parsed.data.clientComments
+            ? [{ label: 'Client Comments', value: parsed.data.clientComments }]
+            : []),
+        ],
+        ctaLabel: 'Open Staff Portal',
+        ctaUrl: adminUrl,
+      }),
       referenceId: row.siteOrderNo,
     });
 
@@ -955,8 +1161,9 @@ clientRouter.get('/installation-photos/:photoId', requireClientAuth, async (req:
     }
 
     const buf = Buffer.from(row.photo.contentBase64, 'base64');
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
     res.setHeader('Content-Type', row.photo.mimeType);
-    res.setHeader('Content-Disposition', `inline; filename="${row.photo.fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${row.photo.fileName.replace(/"/g, '')}"`);
     res.send(buf);
   } catch (error) {
     console.error('Client photo fetch error:', error);

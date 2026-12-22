@@ -16,14 +16,24 @@ import {
   rateCardConfig,
   siteOrders,
 } from '../../db/schema.ts';
-import { PHOTO_RECORD_SLOTS } from '../../shared/agreementContent.ts';
+import {
+  COMPLETED_HANDOVER_FORM_SLOT,
+  PHOTO_RECORD_SLOTS,
+  calculateVatBreakdown,
+  formatContractTermLabel,
+  formatMaloti,
+  parseContractTermMonths,
+} from '../../shared/agreementContent.ts';
 import { createEmptyPartAFormData } from '../../shared/types.ts';
 import {
+  buildTConnectEmailHtml,
   combineStoredRecipients,
+  dispatchClientConfirmationEmail,
   dispatchNotificationEmail,
   getActiveEmailProvider,
   getActiveWhatsAppProvider,
   getOrCreateNotificationSettings,
+  getPublicAppUrl,
   normalizeWhatsAppNumber,
   splitStoredRecipients,
 } from '../mailer.ts';
@@ -74,6 +84,17 @@ const siteOrderAdminUpdateSchema = z.object({
   activationDate: z.string().trim().max(30).nullable().optional(),
   activationNoticeSent: z.boolean().optional(),
   activationNoticeDate: z.string().trim().max(30).nullable().optional(),
+  resendActivationNotice: z.boolean().optional(),
+  siteTermType: z
+    .string()
+    .trim()
+    .refine(
+      (val) =>
+        ['term_6', 'term_12', 'term_24', 'standard_36', 'co_terminus'].includes(val) ||
+        /^custom_([1-9]|[1-9]\d|1[01]\d|120)$/.test(val),
+      'Invalid contract term selected'
+    )
+    .optional(),
   siteTermEndsAt: z.string().trim().max(30).nullable().optional(),
   specialConditions: z.string().trim().max(2000).optional(),
   equipmentItems: z.array(z.record(z.string(), z.unknown())).optional(),
@@ -118,12 +139,21 @@ const installationReportUpsertSchema = z.object({
 });
 
 const photoUploadSchema = z.object({
-  slotIndex: z.number().int().min(1).max(8),
+  slotIndex: z.number().int().refine(
+    (idx) => PHOTO_RECORD_SLOTS.some((s) => s.index === idx),
+    'Invalid photographic record slot'
+  ),
   fileName: z.string().trim().min(1).max(200),
   mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
   contentBase64: z.string().min(10).max(11_500_000),
   capturedAt: z.string().trim().max(60).optional().default(''),
   gpsTag: z.string().trim().max(120).optional().default(''),
+});
+
+const completedHandoverFormSchema = z.object({
+  fileName: z.string().trim().min(1).max(200),
+  mimeType: z.enum(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']),
+  contentBase64: z.string().min(10).max(14_000_000),
 });
 
 const rateCardUpdateSchema = z.object({
@@ -467,6 +497,20 @@ adminRouter.patch('/applications/:id/review', requireAdminAuth, async (req, res)
   }
 
   try {
+    const [existingBefore] = await db
+      .select({
+        status: masterApplications.status,
+        clientId: masterApplications.clientId,
+      })
+      .from(masterApplications)
+      .where(eq(masterApplications.id, id))
+      .limit(1);
+
+    if (!existingBefore) {
+      res.status(404).json({ error: 'Application not found.' });
+      return;
+    }
+
     const updateValues: Record<string, unknown> = {
       status: parsed.data.status,
       updatedAt: new Date(),
@@ -487,6 +531,65 @@ adminRouter.patch('/applications/:id/review', requireAdminAuth, async (req, res)
     if (!updated) {
       res.status(404).json({ error: 'Application not found.' });
       return;
+    }
+
+    // Notify client automatically when their Master Application is approved
+    if (parsed.data.status === 'approved' && existingBefore.status !== 'approved') {
+      const [clientRow] = await db
+        .select({
+          email: clientAccounts.email,
+          firstName: clientAccounts.firstName,
+        })
+        .from(clientAccounts)
+        .where(eq(clientAccounts.id, existingBefore.clientId))
+        .limit(1);
+
+      if (clientRow?.email) {
+        const fd = (updated.formData || {}) as Record<string, unknown>;
+        const companyName = String(fd.registeredName || '').trim() || clientRow.email;
+        const primaryContactEmail = String(fd.primaryContactEmail || '').trim();
+        const accountNo = updated.accountNumber || `APP-${updated.id}`;
+        const countersignName = parsed.data.tconnectCountersign?.fullName || 'T-Connect Authorised Signatory';
+        const appUrl = getPublicAppUrl();
+        const greeting = clientRow.firstName || 'Valued Client';
+
+        await dispatchClientConfirmationEmail({
+          eventType: 'client_application_approved',
+          to: [clientRow.email, ...(primaryContactEmail ? [primaryContactEmail] : [])],
+          subject: `Application Approved — ${accountNo} (${companyName})`,
+          textBody: [
+            `Dear ${greeting},`,
+            '',
+            `Great news — your T-Connect Master Subscriber Application for ${companyName} has been approved and countersigned.`,
+            '',
+            `Account Reference: ${accountNo}`,
+            `Registered Entity: ${companyName}`,
+            `Countersigned By: ${countersignName}`,
+            '',
+            `You can now sign in to the Client Portal to download your executed Master Agreement PDF and submit Annexure A Site Orders for your sites.`,
+            '',
+            `Open Client Portal: ${appUrl}`,
+          ].join('\n'),
+          htmlBody: buildTConnectEmailHtml({
+            eyebrow: 'Account Approved',
+            title: 'Your Master Agreement is Approved',
+            intro: `Dear ${greeting}, your T-Connect Business Internet Master Subscriber Application for ${companyName} has been approved and countersigned.`,
+            rows: [
+              { label: 'Account Reference', value: accountNo, mono: true, strong: true },
+              { label: 'Registered Entity', value: companyName, strong: true },
+              { label: 'Countersigned By', value: countersignName },
+              { label: 'Status', value: 'Approved & Active', strong: true },
+            ],
+            nextSteps: [
+              'Sign in to the Client Portal to view or print your countersigned Master Subscriber Agreement.',
+              'Submit Annexure A Site Orders for each branch or office to schedule installation.',
+            ],
+            ctaLabel: 'Order Your First Site',
+            ctaUrl: `${appUrl}/portal/sites`,
+          }),
+          referenceId: accountNo,
+        });
+      }
     }
 
     res.json(updated);
@@ -574,18 +677,25 @@ adminRouter.patch('/site-orders/:id', requireAdminAuth, async (req, res) => {
       return;
     }
 
+    const effectiveTermType = parsed.data.siteTermType ?? existing.siteTermType;
+    const termMonths = parseContractTermMonths(effectiveTermType);
     let computedEndDate = parsed.data.siteTermEndsAt;
-    if (
-      parsed.data.activationDate &&
-      !computedEndDate &&
-      existing.siteTermType === 'standard_36'
-    ) {
+    if (parsed.data.activationDate && !computedEndDate && termMonths !== null) {
       const start = new Date(parsed.data.activationDate);
       if (!Number.isNaN(start.getTime())) {
-        start.setMonth(start.getMonth() + 36);
+        start.setMonth(start.getMonth() + termMonths);
         computedEndDate = start.toISOString().split('T')[0];
       }
     }
+
+    const shouldSendActivationEmail =
+      parsed.data.activationNoticeSent === true &&
+      (!existing.activationNoticeSent || parsed.data.resendActivationNotice === true);
+
+    const effectiveNoticeDate =
+      parsed.data.activationNoticeSent === true
+        ? parsed.data.activationNoticeDate || existing.activationNoticeDate || new Date().toISOString().split('T')[0]
+        : parsed.data.activationNoticeDate;
 
     const [updated] = await updateReturning(
       siteOrders,
@@ -595,9 +705,8 @@ adminRouter.patch('/site-orders/:id', requireAdminAuth, async (req, res) => {
         ...(parsed.data.activationNoticeSent !== undefined
           ? { activationNoticeSent: parsed.data.activationNoticeSent }
           : {}),
-        ...(parsed.data.activationNoticeDate !== undefined
-          ? { activationNoticeDate: parsed.data.activationNoticeDate }
-          : {}),
+        ...(effectiveNoticeDate !== undefined ? { activationNoticeDate: effectiveNoticeDate } : {}),
+        ...(parsed.data.siteTermType !== undefined ? { siteTermType: parsed.data.siteTermType } : {}),
         ...(computedEndDate !== undefined ? { siteTermEndsAt: computedEndDate } : {}),
         ...(parsed.data.specialConditions !== undefined
           ? { specialConditions: parsed.data.specialConditions }
@@ -611,7 +720,101 @@ adminRouter.patch('/site-orders/:id', requireAdminAuth, async (req, res) => {
       eq(siteOrders.id, id)
     );
 
-    res.json(updated);
+    let activationEmailRecipients: string[] = [];
+    if (shouldSendActivationEmail && updated) {
+      const [ownerInfo] = await db
+        .select({
+          clientEmail: clientAccounts.email,
+          clientFirstName: clientAccounts.firstName,
+          formData: masterApplications.formData,
+          accountNumber: masterApplications.accountNumber,
+        })
+        .from(masterApplications)
+        .innerJoin(clientAccounts, eq(masterApplications.clientId, clientAccounts.id))
+        .where(eq(masterApplications.id, updated.applicationId))
+        .limit(1);
+
+      if (ownerInfo?.clientEmail) {
+        const fd = (ownerInfo.formData || {}) as Record<string, unknown>;
+        const companyName = String(fd.registeredName || '').trim() || ownerInfo.clientEmail;
+        const primaryContactEmail = String(fd.primaryContactEmail || '').trim();
+        const onsiteEmail = String((updated.onsiteContact as Record<string, unknown>)?.email || '').trim();
+        const recipients = Array.from(
+          new Set(
+            [ownerInfo.clientEmail, primaryContactEmail, onsiteEmail]
+              .map((e) => e.trim().toLowerCase())
+              .filter(Boolean)
+          )
+        );
+        activationEmailRecipients = recipients;
+
+        const greeting = ownerInfo.clientFirstName || 'Valued Client';
+        const appUrl = getPublicAppUrl();
+        const monthlyVat = calculateVatBreakdown(Number(updated.discountedMonthlyFee || 0));
+        const termDisplay = formatContractTermLabel(updated.siteTermType);
+        const activationDateDisplay = updated.activationDate || new Date().toISOString().split('T')[0];
+
+        await dispatchClientConfirmationEmail({
+          eventType: 'client_site_activated',
+          to: recipients,
+          subject: `Service Activation Notice — ${updated.siteName} (${updated.siteOrderNo})`,
+          textBody: [
+            `Dear ${greeting},`,
+            '',
+            `Your T-Connect Business Internet service at ${updated.siteName} is now active.`,
+            '',
+            `Site Order No: ${updated.siteOrderNo}`,
+            `Client: ${companyName}`,
+            `Site: ${updated.siteName} (${updated.district})`,
+            `Plan: ${updated.planCode}`,
+            `Contract Term: ${termDisplay}`,
+            `Site Activation Date: ${activationDateDisplay}`,
+            ...(updated.siteTermEndsAt ? [`Contract End Date: ${updated.siteTermEndsAt}`] : []),
+            `Monthly Fee (Incl. 15% VAT): ${formatMaloti(monthlyVat.inclVat)} (${formatMaloti(monthlyVat.exclVat)} excl. VAT)`,
+            '',
+            `Under Clause 4.3 of the Master Terms, please notify us in writing within 2 Business Days if the Service is not working as expected at this Site.`,
+            '',
+            `View your live Site Register & Handover Report: ${appUrl}/portal/register`,
+          ].join('\n'),
+          htmlBody: buildTConnectEmailHtml({
+            eyebrow: 'Service Activation Notice',
+            title: `${updated.siteName} is Now Active`,
+            intro: `Dear ${greeting}, your T-Connect Starlink Business Internet service at ${updated.siteName} has been activated. Your official activation details are recorded below.`,
+            rows: [
+              { label: 'Site Order No', value: updated.siteOrderNo, mono: true, strong: true },
+              { label: 'Client Entity', value: companyName, strong: true },
+              { label: 'Site & District', value: `${updated.siteName} (${updated.district})` },
+              { label: 'Service Plan', value: updated.planCode },
+              { label: 'Contract Term', value: termDisplay },
+              { label: 'Activation Date', value: activationDateDisplay, mono: true, strong: true },
+              ...(updated.siteTermEndsAt
+                ? [{ label: 'Contract End Date', value: updated.siteTermEndsAt, mono: true }]
+                : []),
+              {
+                label: 'Monthly Fee (Incl. 15% VAT)',
+                value: `${formatMaloti(monthlyVat.inclVat)} (${formatMaloti(monthlyVat.exclVat)} excl. VAT)`,
+                mono: true,
+                strong: true,
+              },
+            ],
+            nextSteps: [
+              'Review and sign your Schedule 4 Handover Report in the Client Portal if not yet completed.',
+              'Under Clause 4.3, please contact connect@tconnect.africa within 2 Business Days if anything requires adjustment.',
+            ],
+            ctaLabel: 'Open Client Portal',
+            ctaUrl: `${appUrl}/portal/register`,
+            footnote: 'Support: connect@tconnect.africa · +266 52017346 / +266 59016794',
+          }),
+          referenceId: updated.siteOrderNo,
+        });
+      }
+    }
+
+    res.json({
+      ...updated,
+      activationEmailSent: shouldSendActivationEmail && activationEmailRecipients.length > 0,
+      activationEmailRecipients,
+    });
   } catch (error) {
     console.error('Admin update site order error:', error);
     res.status(500).json({ error: 'Failed to update Site Order.' });
@@ -629,8 +832,10 @@ adminRouter.get('/installation-reports', requireAdminAuth, async (_req, res) => 
         report: installationReports,
         siteOrderNo: siteOrders.siteOrderNo,
         siteName: siteOrders.siteName,
+        district: siteOrders.district,
         physicalAddress: siteOrders.physicalAddress,
         gpsCoordinates: siteOrders.gpsCoordinates,
+        onsiteContact: siteOrders.onsiteContact,
         planCode: siteOrders.planCode,
         formData: masterApplications.formData,
       })
@@ -662,8 +867,10 @@ adminRouter.get('/installation-reports', requireAdminAuth, async (_req, res) => 
           ...r.report,
           siteOrderNo: r.siteOrderNo,
           siteName: r.siteName,
+          district: r.district,
           physicalAddress: r.physicalAddress,
           gpsCoordinates: r.gpsCoordinates,
+          onsiteContact: r.onsiteContact,
           planCode: r.planCode,
           companyName: String((r.formData as Record<string, unknown>)?.registeredName || 'Unnamed Client'),
           photos,
@@ -687,10 +894,12 @@ adminRouter.post('/installation-reports', requireAdminAuth, async (req, res) => 
 
   try {
     const existingReport = await db
-      .select({ id: installationReports.id })
+      .select({ id: installationReports.id, status: installationReports.status })
       .from(installationReports)
       .where(eq(installationReports.siteOrderId, parsed.data.siteOrderId))
       .limit(1);
+
+    const previousStatus = existingReport[0]?.status ?? null;
 
     const payload = {
       status: parsed.data.status,
@@ -727,6 +936,65 @@ adminRouter.post('/installation-reports', requireAdminAuth, async (req, res) => 
             ...payload,
             clientComments: '',
           });
+
+    // Notify client when a Schedule 4 Handover Report is published for their sign-off
+    if (parsed.data.status === 'awaiting_client_signoff' && previousStatus !== 'awaiting_client_signoff') {
+      const [siteInfo] = await db
+        .select({
+          siteOrderNo: siteOrders.siteOrderNo,
+          siteName: siteOrders.siteName,
+          onsiteContact: siteOrders.onsiteContact,
+          clientEmail: clientAccounts.email,
+          clientFirstName: clientAccounts.firstName,
+        })
+        .from(siteOrders)
+        .innerJoin(masterApplications, eq(siteOrders.applicationId, masterApplications.id))
+        .innerJoin(clientAccounts, eq(masterApplications.clientId, clientAccounts.id))
+        .where(eq(siteOrders.id, parsed.data.siteOrderId))
+        .limit(1);
+
+      if (siteInfo?.clientEmail) {
+        const appUrl = getPublicAppUrl();
+        const greeting = siteInfo.clientFirstName || 'Valued Client';
+        const onsiteEmail = String((siteInfo.onsiteContact as Record<string, unknown>)?.email || '').trim();
+        const speedSummary =
+          parsed.data.avgDownloadMbps || parsed.data.avgUploadMbps
+            ? `${parsed.data.avgDownloadMbps || '—'} Mbps down / ${parsed.data.avgUploadMbps || '—'} Mbps up`
+            : 'Recorded in report';
+
+        await dispatchClientConfirmationEmail({
+          eventType: 'client_handover_ready',
+          to: [siteInfo.clientEmail, ...(onsiteEmail ? [onsiteEmail] : [])],
+          subject: `Handover Report Ready for Sign-Off — ${siteInfo.siteName} (${siteInfo.siteOrderNo})`,
+          textBody: [
+            `Dear ${greeting},`,
+            '',
+            `Your T-Connect installation at ${siteInfo.siteName} (${siteInfo.siteOrderNo}) is complete and the Schedule 4 Installation & Acceptance Report is ready for your digital sign-off.`,
+            '',
+            `Site Order No: ${siteInfo.siteOrderNo}`,
+            `Site Name: ${siteInfo.siteName}`,
+            `Installation Team Lead: ${parsed.data.teamLead || 'T-Connect Field Engineering'}`,
+            `Measured Speeds: ${speedSummary}`,
+            '',
+            `Review photos & sign off here: ${appUrl}/portal/handover`,
+          ].join('\n'),
+          htmlBody: buildTConnectEmailHtml({
+            eyebrow: 'Handover Ready',
+            title: `Installation Report Ready for Sign-Off`,
+            intro: `Dear ${greeting}, installation at ${siteInfo.siteName} is complete. Please review the site photos, speed test results, and equipment serials in the Client Portal and add your digital sign-off.`,
+            rows: [
+              { label: 'Site Order No', value: siteInfo.siteOrderNo, mono: true, strong: true },
+              { label: 'Site Name', value: siteInfo.siteName, strong: true },
+              { label: 'Installation Team Lead', value: parsed.data.teamLead || 'T-Connect Field Engineering' },
+              { label: 'Measured Speeds', value: speedSummary, mono: true },
+            ],
+            ctaLabel: 'Review & Sign Handover Report',
+            ctaUrl: `${appUrl}/portal/handover`,
+          }),
+          referenceId: siteInfo.siteOrderNo,
+        });
+      }
+    }
 
     res.json(upserted);
   } catch (error) {
@@ -810,6 +1078,83 @@ adminRouter.post('/installation-reports/:id/photos', requireAdminAuth, async (re
   }
 });
 
+adminRouter.post('/installation-reports/:id/completed-form', requireAdminAuth, async (req, res) => {
+  const reportId = Number(req.params.id);
+  if (!Number.isInteger(reportId) || reportId <= 0) {
+    res.status(400).json({ error: 'Invalid report ID.' });
+    return;
+  }
+
+  const parsed = completedHandoverFormSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid handover form file.' });
+    return;
+  }
+
+  try {
+    const [reportRow] = await db
+      .select({
+        id: installationReports.id,
+        siteOrderNo: siteOrders.siteOrderNo,
+      })
+      .from(installationReports)
+      .innerJoin(siteOrders, eq(installationReports.siteOrderId, siteOrders.id))
+      .where(eq(installationReports.id, reportId))
+      .limit(1);
+
+    if (!reportRow) {
+      res.status(404).json({ error: 'Installation report not found.' });
+      return;
+    }
+
+    const rawBase64 = parsed.data.contentBase64.replace(/^data:[^;]+;base64,/, '');
+    const buf = Buffer.from(rawBase64, 'base64');
+    if (buf.byteLength > 10 * 1024 * 1024) {
+      res.status(400).json({ error: 'Completed handover form exceeds 10 MB limit.' });
+      return;
+    }
+
+    const cleanName = parsed.data.fileName.replace(/[^\w.\-() ]+/g, '_');
+
+    await db
+      .delete(installationPhotos)
+      .where(
+        and(
+          eq(installationPhotos.reportId, reportId),
+          eq(installationPhotos.slotIndex, COMPLETED_HANDOVER_FORM_SLOT)
+        )
+      );
+
+    const insertedRow = await insertReturning(installationPhotos, {
+      reportId,
+      slotIndex: COMPLETED_HANDOVER_FORM_SLOT,
+      slotLabel: 'Completed Handover Form',
+      fileName: cleanName || `${reportRow.siteOrderNo}_handover_form.pdf`,
+      mimeType: parsed.data.mimeType,
+      byteSize: buf.byteLength,
+      contentBase64: rawBase64,
+      capturedAt: new Date().toISOString(),
+      gpsTag: '',
+    });
+
+    res.status(201).json({
+      id: insertedRow.id,
+      reportId: insertedRow.reportId,
+      slotIndex: insertedRow.slotIndex,
+      slotLabel: insertedRow.slotLabel,
+      fileName: insertedRow.fileName,
+      mimeType: insertedRow.mimeType,
+      byteSize: insertedRow.byteSize,
+      capturedAt: insertedRow.capturedAt,
+      gpsTag: insertedRow.gpsTag,
+      uploadedAt: insertedRow.uploadedAt,
+    });
+  } catch (error) {
+    console.error('Upload completed handover form error:', error);
+    res.status(500).json({ error: 'Failed to upload completed handover form.' });
+  }
+});
+
 adminRouter.get('/installation-photos/:photoId', requireAdminAuth, async (req, res) => {
   const photoId = Number(req.params.photoId);
   if (!Number.isInteger(photoId) || photoId <= 0) {
@@ -828,8 +1173,9 @@ adminRouter.get('/installation-photos/:photoId', requireAdminAuth, async (req, r
       return;
     }
     const buf = Buffer.from(photo.contentBase64, 'base64');
+    const disposition = req.query.download === '1' ? 'attachment' : 'inline';
     res.setHeader('Content-Type', photo.mimeType);
-    res.setHeader('Content-Disposition', `inline; filename="${photo.fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', `${disposition}; filename="${photo.fileName.replace(/"/g, '')}"`);
     res.send(buf);
   } catch (error) {
     console.error('Admin photo view error:', error);
@@ -980,13 +1326,29 @@ adminRouter.put('/notifications', requireAdminAuth, async (req, res) => {
 
 adminRouter.post('/notifications/test', requireAdminAuth, async (_req, res) => {
   try {
+    const appUrl = getPublicAppUrl();
     const result = await dispatchNotificationEmail({
       eventType: 'test_notification',
       subject: 'T-Connect Portal — Test Real-Time Alert',
-      textBody:
-        'This is a verification alert from the T-Connect Master Subscriber Platform v2.0. Submission alerts are routed to your configured Microsoft 365 email and WhatsApp recipients.',
-      htmlBody:
-        '<div style="font-family:-apple-system,sans-serif;color:#1d1d1f;"><h3>T-Connect Notification Verification</h3><p>This confirms your T-Connect Master Subscriber Platform real-time notification workflow is connected.</p></div>',
+      textBody: [
+        'This is a verification alert from the T-Connect Master Subscriber Platform v2.0.',
+        'Submission alerts are routed to your configured Microsoft 365 email and WhatsApp recipients.',
+        '',
+        `Open Staff Portal: ${appUrl}/admin`,
+      ].join('\n'),
+      htmlBody: buildTConnectEmailHtml({
+        eyebrow: 'Connection Verified',
+        title: 'T-Connect Real-Time Alerts Active',
+        intro:
+          'This confirms your T-Connect Master Subscriber Platform email and WhatsApp notification workflow is live and connected.',
+        rows: [
+          { label: 'Active Email Provider', value: getActiveEmailProvider(), mono: true },
+          { label: 'Active WhatsApp Provider', value: getActiveWhatsAppProvider(), mono: true },
+          { label: 'Portal URL', value: appUrl, mono: true },
+        ],
+        ctaLabel: 'Open Staff Portal',
+        ctaUrl: `${appUrl}/admin`,
+      }),
       referenceId: 'TEST',
     });
     res.json(result);

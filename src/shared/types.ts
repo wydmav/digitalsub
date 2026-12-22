@@ -152,7 +152,7 @@ export interface SiteOrderRecord {
   nonStandardWorkFee: string;
   totalInitialInvoice: string;
   equipmentItems: EquipmentLineItem[];
-  siteTermType: 'standard_36' | 'co_terminus';
+  siteTermType: string;
   coTerminusOrderNo: string;
   coTerminusEndDate: string;
   adjustedMonthlyFee: string | null;
@@ -211,8 +211,10 @@ export interface InstallationReportRecord {
   siteOrderId: number;
   siteOrderNo?: string;
   siteName?: string;
+  district?: string;
   physicalAddress?: string;
   gpsCoordinates?: string;
+  onsiteContact?: { name?: string; telephone?: string; email?: string };
   companyName?: string;
   planCode?: string;
   status: 'draft' | 'awaiting_client_signoff' | 'accepted';
@@ -223,26 +225,42 @@ export interface InstallationReportRecord {
   clientRepresentative: string;
   contactNumber: string;
   equipmentInstalled: {
-    starlinkKitType: string;
-    kitSerialNo: string;
-    dishSerial: string;
-    routerSerial: string;
-    serviceLineNo: string;
-    plan: string;
-    accessPoints: string;
-    switches: string;
-    upsSurgeProtection: string;
-    otherEquipment: string;
+    starlinkTerminal?: {
+      model: string;
+      quantity: number;
+      serialNumbers: string[];
+      condition: string;
+    };
+    additionalEquipment?: Array<{
+      category: string;
+      description: string;
+      quantity: number;
+      serialNumbers: string[];
+      condition: string;
+    }>;
+    // Legacy flat fields preserved for previously submitted reports
+    starlinkKitType?: string;
+    kitSerialNo?: string;
+    dishSerial?: string;
+    routerSerial?: string;
+    serviceLineNo?: string;
+    plan?: string;
+    accessPoints?: string;
+    switches?: string;
+    upsSurgeProtection?: string;
+    otherEquipment?: string;
   };
   installationDetails: {
-    mountType: string;
-    mountHeightM: string;
-    mountingSurface: string;
-    cableLengthM: string;
-    cableEntryMethod: string;
+    workTypes?: string[];
     weatherproofingDone: boolean;
-    powerSource: string;
     earthingGrounding: boolean;
+    // Legacy physical spec fields preserved for older reports
+    mountType?: string;
+    mountHeightM?: string;
+    mountingSurface?: string;
+    cableLengthM?: string;
+    cableEntryMethod?: string;
+    powerSource?: string;
   };
   speedTests: SpeedTestRow[];
   obstructionPct: string;

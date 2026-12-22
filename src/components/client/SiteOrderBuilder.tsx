@@ -2,9 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Check, MapPin, Plus, Send } from 'lucide-react';
 import { clientApi } from '../../lib/api.ts';
 import {
+  CONTRACT_TERM_PRESETS,
   LESOTHO_DISTRICTS,
   SITE_POWER_SOURCES,
+  calculateVatBreakdown,
   calculateVolumeTier,
+  formatContractTermLabel,
   formatMaloti,
 } from '../../shared/agreementContent.ts';
 import type {
@@ -43,7 +46,7 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
   const [buildingName, setBuildingName] = useState('');
   const [floorRoom, setFloorRoom] = useState('');
   const [rackEquipmentRoom, setRackEquipmentRoom] = useState('');
-  const [powerSources, setPowerSources] = useState<string[]>(['Grid']);
+  const [powerSources, setPowerSources] = useState<string[]>([SITE_POWER_SOURCES[0]]);
   const [onsiteName, setOnsiteName] = useState(application.formData.technicalContact?.name || '');
   const [onsiteTel, setOnsiteTel] = useState(application.formData.technicalContact?.mobile || '');
   const [onsiteEmail, setOnsiteEmail] = useState(application.formData.technicalContact?.email || '');
@@ -58,14 +61,10 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
   const [planCode, setPlanCode] = useState<string>(plans[1]?.code || 'Core');
   const [customEnterpriseFee, setCustomEnterpriseFee] = useState<string>('');
   const [customEnterpriseFup, setCustomEnterpriseFup] = useState<string>('');
-  const [transportReturnKm, setTransportReturnKm] = useState<string>('0');
-  const [installationFee, setInstallationFee] = useState<string>('0');
-  const [nonStandardWorkFee, setNonStandardWorkFee] = useState<string>('0');
   const [equipmentItems, setEquipmentItems] = useState<EquipmentLineItem[]>(DEFAULT_EQUIPMENT);
 
-  const [siteTermType, setSiteTermType] = useState<'standard_36' | 'co_terminus'>('standard_36');
-  const [coTerminusOrderNo, setCoTerminusOrderNo] = useState('');
-  const [coTerminusEndDate, setCoTerminusEndDate] = useState('');
+  const [termSelection, setTermSelection] = useState<'term_6' | 'term_12' | 'term_24' | 'custom'>('term_12');
+  const [customTermMonths, setCustomTermMonths] = useState<string>('36');
   const [billingMode, setBillingMode] = useState<'consolidated' | 'separate'>('consolidated');
   const [costCentre, setCostCentre] = useState('');
   const [poNumber, setPoNumber] = useState(application.formData.standingPoNo || '');
@@ -88,26 +87,23 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
       : Number(plan?.monthlyFeeExclVat || 0);
     const tier = calculateVolumeTier(activeCountAfterAdd, rateCard?.volumeTiers);
     const discountedMonthly = Number((baseMonthly * (1 - tier.discountPct / 100)).toFixed(2));
-    const transportRate = rateCard?.adHocCharges?.transportPerKmReturn ?? 8;
-    const transport = Number((Number(transportReturnKm || 0) * transportRate).toFixed(2));
     const clientEquip = equipmentItems
       .filter((e) => e.suppliedAs === 'Purchased (Client)')
       .reduce((sum, e) => sum + e.qty * e.clientPrice, 0);
-    const install = Number(installationFee || 0);
-    const nonStd = Number(nonStandardWorkFee || 0);
-    const totalInitial = Number((discountedMonthly + transport + clientEquip + install + nonStd).toFixed(2));
-    return { plan, tier, baseMonthly, discountedMonthly, transport, clientEquip, totalInitial };
-  }, [
-    siteOrders,
-    plans,
-    planCode,
-    customEnterpriseFee,
-    rateCard,
-    transportReturnKm,
-    equipmentItems,
-    installationFee,
-    nonStandardWorkFee,
-  ]);
+    const totalInitialExclVat = Number((discountedMonthly + clientEquip).toFixed(2));
+    const monthlyVat = calculateVatBreakdown(discountedMonthly);
+    const initialVat = calculateVatBreakdown(totalInitialExclVat);
+    return {
+      plan,
+      tier,
+      baseMonthly,
+      discountedMonthly,
+      clientEquip,
+      totalInitialExclVat,
+      monthlyVat,
+      initialVat,
+    };
+  }, [siteOrders, plans, planCode, customEnterpriseFee, rateCard, equipmentItems]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -122,6 +118,18 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
       setError('Please sign Section 9 using the Signature Studio before submitting the Site Order.');
       return;
     }
+
+    const parsedCustomMonths = Number(customTermMonths);
+    if (
+      termSelection === 'custom' &&
+      (!Number.isInteger(parsedCustomMonths) || parsedCustomMonths < 1 || parsedCustomMonths > 120)
+    ) {
+      setError('Enter a valid custom contract length between 1 and 120 months in Section 6.');
+      return;
+    }
+
+    const resolvedTermType =
+      termSelection === 'custom' ? `custom_${parsedCustomMonths}` : termSelection;
 
     setSubmitting(true);
     try {
@@ -146,13 +154,13 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
         planCode,
         customEnterpriseFee: pricing.plan?.isCustom ? Number(customEnterpriseFee || 0) : undefined,
         customEnterpriseFup: pricing.plan?.isCustom ? customEnterpriseFup : undefined,
-        transportReturnKm: Number(transportReturnKm || 0),
-        installationFee: Number(installationFee || 0),
-        nonStandardWorkFee: Number(nonStandardWorkFee || 0),
+        transportReturnKm: 0,
+        installationFee: 0,
+        nonStandardWorkFee: 0,
         equipmentItems,
-        siteTermType,
-        coTerminusOrderNo,
-        coTerminusEndDate,
+        siteTermType: resolvedTermType,
+        coTerminusOrderNo: '',
+        coTerminusEndDate: '',
         billingMode,
         costCentre,
         poNumber,
@@ -165,7 +173,9 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
         },
       });
       onOrderCreated(created);
-      setSuccess(`Site Order ${created.siteOrderNo} signed and submitted. T-Connect has been notified.`);
+      setSuccess(
+        `Site Order ${created.siteOrderNo} signed and submitted. Need another branch or office connected? Click "Order New Site" to log additional sites.`
+      );
       setSiteName('');
       setPhysicalAddress('');
       setGpsCoordinates('');
@@ -195,6 +205,18 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
           <Plus className="h-4 w-4" />
           {showForm ? 'View Submitted Orders' : 'Order New Site'}
         </button>
+      </div>
+
+      <div className="rounded-xl border border-[#E5E5EA] bg-[#F5F5F7] px-4 py-3 text-xs leading-relaxed text-[#424245]">
+        <strong className="font-semibold text-[#1D1D1F]">Ordering for multiple sites?</strong> Submit one Site Order per
+        branch or location. After submitting your first site, you can click{' '}
+        <span className="font-medium text-[#1D1D1F]">Order New Site</span> again to add more sites — multi-site volume
+        discounts apply automatically as your active sites grow.
+        {siteOrders.length > 0 && (
+          <span className="ml-2 font-mono font-medium text-[#1D1D1F]">
+            ({siteOrders.length} {siteOrders.length === 1 ? 'site' : 'sites'} logged)
+          </span>
+        )}
       </div>
 
       {error && (
@@ -280,10 +302,22 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-[#424245] mb-2">Power Available at Site</label>
-              <div className="flex flex-wrap gap-4">
+              <label className="block text-xs font-medium text-[#424245] mb-1">
+                What power is available at this site?
+              </label>
+              <p className="text-xs text-[#6E6E73] mb-2.5">
+                Tick all electricity options currently available at this location.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 {SITE_POWER_SOURCES.map((src) => (
-                  <label key={src} className="inline-flex items-center gap-2 text-sm text-[#1D1D1F] cursor-pointer">
+                  <label
+                    key={src}
+                    className={`flex items-center gap-2.5 rounded-lg border px-3.5 py-2.5 text-sm cursor-pointer transition-colors ${
+                      powerSources.includes(src)
+                        ? 'border-[#1D1D1F] bg-[#F5F5F7] text-[#1D1D1F] font-medium'
+                        : 'border-[#E5E5EA] bg-white text-[#424245] hover:border-[#D2D2D7]'
+                    }`}
+                  >
                     <input
                       type="checkbox"
                       checked={powerSources.includes(src)}
@@ -395,7 +429,7 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
           {/* 4. Service & Live Volume Pricing */}
           <section className="space-y-4">
             <h2 className="text-base font-semibold text-[#1D1D1F] border-b border-[#E5E5EA] pb-2">
-              4. Service Plan &amp; Pricing (Excl. VAT)
+              4. Service Plan &amp; Pricing
             </h2>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
@@ -461,71 +495,46 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-[#424245] mb-1.5">
-                  Return Transport Distance Beyond 20 km (km × M{rateCard?.adHocCharges?.transportPerKmReturn ?? 8})
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={transportReturnKm}
-                  onChange={(e) => setTransportReturnKm(e.target.value)}
-                  className="tc-input font-mono"
-                />
+            {/* Live Pricing Summary Strip (Real-Time 15% VAT Inclusive) */}
+            <div className="rounded-xl border border-[#D2D2D7] bg-[#F5F5F7] p-5 space-y-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+                <div>
+                  <span className="text-xs text-[#6E6E73] block">Volume Tier Applied</span>
+                  <span className="mt-0.5 text-sm font-semibold text-[#1D1D1F]">
+                    {pricing.tier.label} ({pricing.tier.discountPct}% off)
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#6E6E73] block">Monthly Fee (Excl. VAT)</span>
+                  <span className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
+                    {formatMaloti(pricing.monthlyVat.exclVat)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#6E6E73] block">Lesotho VAT (15%)</span>
+                  <span className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
+                    {formatMaloti(pricing.monthlyVat.vatAmount)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-xs text-[#6E6E73] block">Monthly Price (Incl. 15% VAT)</span>
+                  <span className="mt-0.5 font-mono text-base font-bold tabular-nums text-[#EA580C]">
+                    {formatMaloti(pricing.monthlyVat.inclVat)}
+                  </span>
+                </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-[#424245] mb-1.5">
-                  Installation Fee (M · Standard ≤20 km = 0)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={installationFee}
-                  onChange={(e) => setInstallationFee(e.target.value)}
-                  className="tc-input font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-[#424245] mb-1.5">
-                  Non-Standard Work (M · Masts / Trenching)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={nonStandardWorkFee}
-                  onChange={(e) => setNonStandardWorkFee(e.target.value)}
-                  className="tc-input font-mono"
-                />
-              </div>
-            </div>
-
-            {/* Live Pricing Summary Strip */}
-            <div className="rounded-xl border border-[#D2D2D7] bg-[#F5F5F7] p-5 grid grid-cols-2 sm:grid-cols-4 gap-4">
-              <div>
-                <span className="text-xs text-[#6E6E73] block">Volume Tier Applied</span>
-                <span className="mt-0.5 text-sm font-semibold text-[#1D1D1F]">
-                  {pricing.tier.label} ({pricing.tier.discountPct}% off)
-                </span>
-              </div>
-              <div>
-                <span className="text-xs text-[#6E6E73] block">Discounted Monthly Fee</span>
-                <span className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
-                  {formatMaloti(pricing.discountedMonthly)}
-                </span>
-              </div>
-              <div>
-                <span className="text-xs text-[#6E6E73] block">Transport &amp; Equipment</span>
-                <span className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
-                  {formatMaloti(pricing.transport + pricing.clientEquip)}
-                </span>
-              </div>
-              <div>
-                <span className="text-xs text-[#6E6E73] block">Total Initial Invoice (excl. VAT)</span>
-                <span className="mt-0.5 font-mono text-base font-bold tabular-nums text-[#EA580C]">
-                  {formatMaloti(pricing.totalInitial)}
-                </span>
-              </div>
+              {pricing.clientEquip > 0 && (
+                <div className="border-t border-[#E5E5EA] pt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#424245]">
+                  <span>
+                    Purchased client equipment (excl. VAT):{' '}
+                    <strong className="font-mono text-[#1D1D1F]">{formatMaloti(pricing.clientEquip)}</strong>
+                  </span>
+                  <span>
+                    Estimated initial invoice (incl. 15% VAT):{' '}
+                    <strong className="font-mono text-[#1D1D1F]">{formatMaloti(pricing.initialVat.inclVat)}</strong>
+                  </span>
+                </div>
+              )}
             </div>
           </section>
 
@@ -594,42 +603,54 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
           <section className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-3">
               <h2 className="text-base font-semibold text-[#1D1D1F] border-b border-[#E5E5EA] pb-2">
-                6. Site Term
+                6. Contract Term
               </h2>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
-                <input
-                  type="radio"
-                  name="siteTermType"
-                  checked={siteTermType === 'standard_36'}
-                  onChange={() => setSiteTermType('standard_36')}
-                  className="accent-[#1D1D1F]"
-                />
-                36 months from Site Activation Date (standard)
-              </label>
-              <label className="flex items-center gap-2.5 text-sm cursor-pointer">
-                <input
-                  type="radio"
-                  name="siteTermType"
-                  checked={siteTermType === 'co_terminus'}
-                  onChange={() => setSiteTermType('co_terminus')}
-                  className="accent-[#1D1D1F]"
-                />
-                Co-terminus with existing Site Order (minimum 12 months, Clause 4.5)
-              </label>
-              {siteTermType === 'co_terminus' && (
-                <div className="grid grid-cols-2 gap-3 pt-1">
-                  <input
-                    value={coTerminusOrderNo}
-                    onChange={(e) => setCoTerminusOrderNo(e.target.value)}
-                    placeholder="Existing Site Order No."
-                    className="tc-input font-mono"
-                  />
-                  <input
-                    type="date"
-                    value={coTerminusEndDate}
-                    onChange={(e) => setCoTerminusEndDate(e.target.value)}
-                    className="tc-input font-mono"
-                  />
+              <p className="text-xs text-[#6E6E73]">
+                Choose a contract duration starting from the Site Activation Date.
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {CONTRACT_TERM_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    onClick={() => setTermSelection(preset.value)}
+                    className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                      termSelection === preset.value
+                        ? 'border-[#1D1D1F] bg-[#1D1D1F] text-white'
+                        : 'border-[#E5E5EA] bg-white text-[#424245] hover:border-[#D2D2D7]'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setTermSelection('custom')}
+                  className={`rounded-lg border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                    termSelection === 'custom'
+                      ? 'border-[#1D1D1F] bg-[#1D1D1F] text-white'
+                      : 'border-[#E5E5EA] bg-white text-[#424245] hover:border-[#D2D2D7]'
+                  }`}
+                >
+                  Custom
+                </button>
+              </div>
+              {termSelection === 'custom' && (
+                <div className="flex items-center gap-3 pt-1">
+                  <div className="w-40">
+                    <label className="block text-xs text-[#6E6E73] mb-1">Custom Term (months)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={120}
+                      required
+                      value={customTermMonths}
+                      onChange={(e) => setCustomTermMonths(e.target.value)}
+                      placeholder="e.g. 18"
+                      className="tc-input font-mono"
+                    />
+                  </div>
+                  <p className="text-xs text-[#6E6E73] pt-5">months from Site Activation Date</p>
                 </div>
               )}
             </div>
@@ -746,36 +767,42 @@ export const SiteOrderBuilder: React.FC<SiteOrderBuilderProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-[#E5E5EA] rounded-xl border border-[#E5E5EA] bg-white">
-              {siteOrders.map((order) => (
-                <div key={order.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#6E6E73]">
-                      <span className="font-mono font-semibold text-[#1D1D1F]">{order.siteOrderNo}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{order.district}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="capitalize font-medium text-[#1D1D1F]">
-                        {order.status.replace(/_/g, ' ')}
-                      </span>
+              {siteOrders.map((order) => {
+                const monthlyVat = calculateVatBreakdown(Number(order.discountedMonthlyFee || 0));
+                return (
+                  <div key={order.id} className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-[#6E6E73]">
+                        <span className="font-mono font-semibold text-[#1D1D1F]">{order.siteOrderNo}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{order.district}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatContractTermLabel(order.siteTermType)}</span>
+                        <span aria-hidden="true">·</span>
+                        <span className="capitalize font-medium text-[#1D1D1F]">
+                          {order.status.replace(/_/g, ' ')}
+                        </span>
+                      </div>
+                      <h3 className="text-base font-semibold text-[#1D1D1F]">{order.siteName}</h3>
+                      <p className="text-xs text-[#6E6E73]">{order.physicalAddress}</p>
                     </div>
-                    <h3 className="text-base font-semibold text-[#1D1D1F]">{order.siteName}</h3>
-                    <p className="text-xs text-[#6E6E73]">{order.physicalAddress}</p>
-                  </div>
-                  <div className="sm:text-right space-y-1 shrink-0">
-                    <p className="font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
-                      {formatMaloti(order.discountedMonthlyFee)} / mo
-                    </p>
-                    <p className="text-xs text-[#6E6E73]">
-                      Plan: {order.planCode} · Initial: {formatMaloti(order.totalInitialInvoice)}
-                    </p>
-                    {order.activationDate && (
-                      <p className="text-xs text-[#15803D] font-mono">
-                        Active since {order.activationDate}
+                    <div className="sm:text-right space-y-1 shrink-0">
+                      <p className="font-mono text-sm font-semibold tabular-nums text-[#1D1D1F]">
+                        {formatMaloti(monthlyVat.inclVat)} / mo{' '}
+                        <span className="text-[11px] font-normal text-[#6E6E73]">incl. 15% VAT</span>
                       </p>
-                    )}
+                      <p className="text-xs text-[#6E6E73]">
+                        Plan: {order.planCode} · Excl. VAT: {formatMaloti(monthlyVat.exclVat)}
+                      </p>
+                      {order.activationDate && (
+                        <p className="text-xs text-[#15803D] font-mono">
+                          Active since {order.activationDate}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

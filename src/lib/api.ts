@@ -68,6 +68,23 @@ export const clientApi = {
     const blob = await res.blob();
     return { url: URL.createObjectURL(blob), contentType: blob.type };
   },
+  async downloadFile(path: string, fallbackFileName: string): Promise<void> {
+    const res = await fetch(`/api/client${path}`, {
+      headers: clientBearerToken ? { Authorization: `Bearer ${clientBearerToken}` } : {},
+    });
+    if (!res.ok) {
+      throw new Error('Unable to download file.');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fallbackFileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  },
 };
 
 export const adminApi = {

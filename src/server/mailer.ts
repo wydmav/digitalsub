@@ -1,17 +1,31 @@
 import nodemailer from 'nodemailer';
 import { db, insertReturning } from '../db/index.ts';
 import { notificationLogs, notificationSettings } from '../db/schema.ts';
+import { TCONNECT_ENTITY } from '../shared/agreementContent.ts';
 
 export type NotificationEventType =
   | 'account_application_submitted'
   | 'site_order_submitted'
   | 'installation_report_accepted'
+  | 'client_application_confirmation'
+  | 'client_site_order_confirmation'
+  | 'client_application_approved'
+  | 'client_site_activated'
+  | 'client_handover_ready'
   | 'test_notification';
 
 export type EmailProviderType = 'microsoft_graph' | 'smtp' | 'resend' | 'log_only';
 export type WhatsAppProviderType = 'whatsapp_cloud' | 'twilio_whatsapp' | 'not_configured';
 
 const WHATSAPP_PREFIX = 'whatsapp:';
+
+export function getPublicAppUrl(): string {
+  const configured = process.env.PUBLIC_APP_URL?.trim();
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured.replace(/\/+$/, '');
+  }
+  return 'https://subscribe.tconnect.co.ls';
+}
 
 export function getActiveEmailProvider(): EmailProviderType {
   if (
@@ -56,7 +70,6 @@ export function normalizeWhatsAppNumber(raw: string): string | null {
   if (normalized.startsWith('00')) {
     normalized = '+' + normalized.slice(2);
   } else if (/^[562]\d{7}$/.test(normalized)) {
-    // 8-digit Lesotho local number (e.g. 52017346 -> +26652017346)
     normalized = '+266' + normalized;
   } else if (/^266\d{8}$/.test(normalized)) {
     normalized = '+' + normalized;
@@ -142,6 +155,124 @@ export async function getOrCreateNotificationSettings() {
   }
 }
 
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export interface EmailSummaryRow {
+  label: string;
+  value: string;
+  mono?: boolean;
+  strong?: boolean;
+}
+
+/**
+ * Clean T-Connect branded HTML email layout matching subscribe.tconnect.co.ls
+ * (safe inline styles for Outlook, Microsoft 365, Apple Mail, and Gmail).
+ */
+export function buildTConnectEmailHtml(options: {
+  eyebrow: string;
+  title: string;
+  intro: string;
+  rows: EmailSummaryRow[];
+  nextSteps?: string[];
+  ctaLabel?: string;
+  ctaUrl?: string;
+  footnote?: string;
+}): string {
+  const safeCtaUrl =
+    options.ctaUrl && /^https?:\/\//i.test(options.ctaUrl) ? escapeHtml(options.ctaUrl) : '';
+
+  const rowsHtml = options.rows
+    .map(
+      (row) => `
+      <tr>
+        <td style="padding:10px 0;border-bottom:1px solid #E5E5EA;color:#6E6E73;font-size:13px;width:40%;vertical-align:top;">
+          ${escapeHtml(row.label)}
+        </td>
+        <td style="padding:10px 0;border-bottom:1px solid #E5E5EA;color:#1D1D1F;font-size:13px;${
+          row.strong ? 'font-weight:600;' : ''
+        }${row.mono ? 'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;' : ''}vertical-align:top;">
+          ${escapeHtml(row.value)}
+        </td>
+      </tr>`
+    )
+    .join('');
+
+  const nextStepsHtml =
+    options.nextSteps && options.nextSteps.length > 0
+      ? `
+      <div style="margin-top:22px;padding:16px 18px;background-color:#F5F5F7;border-radius:10px;border:1px solid #E5E5EA;">
+        <p style="margin:0 0 8px;font-size:12px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:#1D1D1F;">
+          What Happens Next
+        </p>
+        <ul style="margin:0;padding-left:18px;color:#424245;font-size:13px;line-height:1.6;">
+          ${options.nextSteps.map((step) => `<li style="margin:4px 0;">${escapeHtml(step)}</li>`).join('')}
+        </ul>
+      </div>`
+      : '';
+
+  const ctaHtml =
+    options.ctaLabel && safeCtaUrl
+      ? `
+      <div style="margin-top:24px;">
+        <a href="${safeCtaUrl}" style="display:inline-block;background-color:#1D1D1F;color:#FFFFFF;text-decoration:none;font-size:13px;font-weight:600;padding:11px 22px;border-radius:999px;">
+          ${escapeHtml(options.ctaLabel)}
+        </a>
+      </div>`
+      : '';
+
+  const footnoteHtml = options.footnote
+    ? `<p style="margin:18px 0 0;font-size:12px;line-height:1.5;color:#6E6E73;">${escapeHtml(options.footnote)}</p>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8" /></head>
+<body style="margin:0;padding:24px 12px;background-color:#F5F5F7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1D1D1F;">
+  <div style="max-width:600px;margin:0 auto;background-color:#FFFFFF;border:1px solid #E5E5EA;border-radius:16px;overflow:hidden;">
+    <div style="height:4px;background-color:#EA580C;"></div>
+    <div style="padding:26px 28px 20px;border-bottom:1px solid #E5E5EA;">
+      <table style="width:100%;border-collapse:collapse;">
+        <tr>
+          <td style="font-size:17px;font-weight:700;letter-spacing:0.18em;color:#1D1D1F;">
+            T-CONNECT<span style="color:#EA580C;">&#9679;</span>
+          </td>
+          <td style="text-align:right;font-size:11px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#6E6E73;">
+            ${escapeHtml(options.eyebrow)}
+          </td>
+        </tr>
+      </table>
+    </div>
+    <div style="padding:28px;">
+      <h1 style="margin:0 0 10px;font-size:21px;font-weight:600;line-height:1.25;color:#1D1D1F;">
+        ${escapeHtml(options.title)}
+      </h1>
+      <p style="margin:0 0 20px;font-size:14px;line-height:1.6;color:#424245;">
+        ${escapeHtml(options.intro)}
+      </p>
+      <table style="width:100%;border-collapse:collapse;">
+        ${rowsHtml}
+      </table>
+      ${nextStepsHtml}
+      ${ctaHtml}
+      ${footnoteHtml}
+    </div>
+    <div style="padding:18px 28px;background-color:#F5F5F7;border-top:1px solid #E5E5EA;font-size:11px;line-height:1.6;color:#6E6E73;">
+      <strong style="color:#1D1D1F;">${escapeHtml(TCONNECT_ENTITY.legalName)}</strong> · Reg. ${escapeHtml(TCONNECT_ENTITY.registrationNo)} · LCA Licence ${escapeHtml(TCONNECT_ENTITY.licenceNo)}<br />
+      ${escapeHtml(TCONNECT_ENTITY.address)}<br />
+      ${escapeHtml(TCONNECT_ENTITY.supportEmail)} · ${escapeHtml(TCONNECT_ENTITY.supportPhones.join(' / '))}
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
 async function sendViaMicrosoftGraph(params: {
   recipients: string[];
   subject: string;
@@ -152,7 +283,6 @@ async function sendViaMicrosoftGraph(params: {
   const clientSecret = process.env.MS_GRAPH_CLIENT_SECRET!.trim();
   const sender = process.env.MS_GRAPH_SENDER!.trim();
 
-  // Request OAuth2 client-credentials token from Microsoft Entra ID
   const tokenBody = new URLSearchParams({
     client_id: clientId,
     client_secret: clientSecret,
@@ -209,6 +339,143 @@ async function sendViaMicrosoftGraph(params: {
   }
 
   return { ok: true };
+}
+
+async function deliverEmailToRecipients(params: {
+  eventType: NotificationEventType;
+  recipients: string[];
+  subject: string;
+  textBody: string;
+  htmlBody: string;
+  referenceId?: string;
+}): Promise<{ status: string; provider: EmailProviderType; recipients: string[]; error?: string }> {
+  const emailProvider = getActiveEmailProvider();
+  const validRecipients = Array.from(
+    new Set(
+      params.recipients
+        .map((r) => r.trim().toLowerCase())
+        .filter((r) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r))
+    )
+  );
+
+  if (validRecipients.length === 0) {
+    await db.insert(notificationLogs).values({
+      eventType: params.eventType,
+      recipients: [],
+      subject: params.subject,
+      provider: emailProvider,
+      deliveryStatus: 'skipped_no_recipients',
+      errorMessage: 'No valid recipient email addresses provided.',
+      referenceId: params.referenceId ?? null,
+    });
+    return { status: 'skipped_no_recipients', provider: emailProvider, recipients: [] };
+  }
+
+  const fromAddress =
+    process.env.EMAIL_FROM?.trim() ||
+    (process.env.SMTP_USER?.trim()
+      ? `T-Connect <${process.env.SMTP_USER.trim()}>`
+      : 'T-Connect <connect@tconnect.africa>');
+
+  let deliveryStatus = 'logged';
+  let errorMessage: string | null = null;
+
+  if (emailProvider === 'microsoft_graph') {
+    try {
+      const res = await sendViaMicrosoftGraph({
+        recipients: validRecipients,
+        subject: params.subject,
+        htmlBody: params.htmlBody,
+      });
+      if (res.ok) {
+        deliveryStatus = 'sent';
+      } else {
+        deliveryStatus = 'failed';
+        errorMessage = res.error ?? 'Microsoft Graph sendMail failed.';
+      }
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'Microsoft Graph dispatch error';
+    }
+  } else if (emailProvider === 'smtp') {
+    try {
+      const port = Number(process.env.SMTP_PORT || 587);
+      const transporter = nodemailer.createTransport({
+        host: process.env.SMTP_HOST!.trim(),
+        port,
+        secure: port === 465,
+        requireTLS: port === 587,
+        tls: { minVersion: 'TLSv1.2' },
+        auth: {
+          user: process.env.SMTP_USER!.trim(),
+          pass: process.env.SMTP_PASS!.trim(),
+        },
+      });
+      await transporter.sendMail({
+        from: fromAddress,
+        to: validRecipients.join(', '),
+        subject: params.subject,
+        text: params.textBody,
+        html: params.htmlBody,
+      });
+      deliveryStatus = 'sent';
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'SMTP dispatch error';
+    }
+  } else if (emailProvider === 'resend') {
+    try {
+      const response = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.RESEND_API_KEY!.trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: fromAddress,
+          to: validRecipients,
+          subject: params.subject,
+          text: params.textBody,
+          html: params.htmlBody,
+        }),
+      });
+      if (response.ok) {
+        deliveryStatus = 'sent';
+      } else {
+        const errText = await response.text();
+        deliveryStatus = 'failed';
+        errorMessage = `Resend HTTP ${response.status}: ${errText.slice(0, 240)}`;
+      }
+    } catch (err) {
+      deliveryStatus = 'failed';
+      errorMessage = err instanceof Error ? err.message : 'Resend dispatch error';
+    }
+  } else {
+    deliveryStatus = 'queued_no_provider';
+    errorMessage =
+      'Configure Microsoft 365 (MS_GRAPH_* or SMTP_*) or RESEND_API_KEY in server .env to enable live outbound email.';
+  }
+
+  try {
+    await db.insert(notificationLogs).values({
+      eventType: params.eventType,
+      recipients: validRecipients,
+      subject: params.subject,
+      provider: emailProvider,
+      deliveryStatus,
+      errorMessage,
+      referenceId: params.referenceId ?? null,
+    });
+  } catch (logErr) {
+    console.error('Failed to write email notification log:', logErr);
+  }
+
+  return {
+    status: deliveryStatus,
+    provider: emailProvider,
+    recipients: validRecipients,
+    error: errorMessage ?? undefined,
+  };
 }
 
 async function sendViaWhatsAppCloud(params: {
@@ -406,6 +673,9 @@ async function dispatchWhatsAppAlerts(params: {
   };
 }
 
+/**
+ * Sends internal staff alerts (Email to configured recipients + WhatsApp to configured staff phones).
+ */
 export async function dispatchNotificationEmail(params: {
   eventType: NotificationEventType;
   subject: string;
@@ -430,137 +700,23 @@ export async function dispatchNotificationEmail(params: {
     return { status: 'skipped_disabled', provider: getActiveEmailProvider(), recipients: emailRecipients };
   }
 
-  const emailProvider = getActiveEmailProvider();
-
-  // Dispatch Email + WhatsApp in parallel so neither channel blocks the other
-  const emailPromise = (async () => {
-    if (emailRecipients.length === 0) {
-      await db.insert(notificationLogs).values({
-        eventType: params.eventType,
-        recipients: [],
-        subject: params.subject,
-        provider: emailProvider,
-        deliveryStatus: 'skipped_no_recipients',
-        errorMessage: 'No recipient email addresses configured in Admin settings.',
-        referenceId: params.referenceId ?? null,
-      });
-      return { status: 'skipped_no_recipients', provider: emailProvider, recipients: [] as string[] };
-    }
-
-    const fromAddress =
-      process.env.EMAIL_FROM?.trim() ||
-      (process.env.SMTP_USER?.trim() ? `T-Connect <${process.env.SMTP_USER.trim()}>` : 'T-Connect <connect@tconnect.africa>');
-
-    let deliveryStatus = 'logged';
-    let errorMessage: string | null = null;
-
-    if (emailProvider === 'microsoft_graph') {
-      try {
-        const res = await sendViaMicrosoftGraph({
-          recipients: emailRecipients,
-          subject: params.subject,
-          htmlBody: params.htmlBody,
-        });
-        if (res.ok) {
-          deliveryStatus = 'sent';
-        } else {
-          deliveryStatus = 'failed';
-          errorMessage = res.error ?? 'Microsoft Graph sendMail failed.';
-        }
-      } catch (err) {
-        deliveryStatus = 'failed';
-        errorMessage = err instanceof Error ? err.message : 'Microsoft Graph dispatch error';
-      }
-    } else if (emailProvider === 'smtp') {
-      try {
-        const port = Number(process.env.SMTP_PORT || 587);
-        const transporter = nodemailer.createTransport({
-          host: process.env.SMTP_HOST!.trim(),
-          port,
-          secure: port === 465,
-          requireTLS: port === 587,
-          tls: { minVersion: 'TLSv1.2' },
-          auth: {
-            user: process.env.SMTP_USER!.trim(),
-            pass: process.env.SMTP_PASS!.trim(),
-          },
-        });
-        await transporter.sendMail({
-          from: fromAddress,
-          to: emailRecipients.join(', '),
-          subject: params.subject,
-          text: params.textBody,
-          html: params.htmlBody,
-        });
-        deliveryStatus = 'sent';
-      } catch (err) {
-        deliveryStatus = 'failed';
-        errorMessage = err instanceof Error ? err.message : 'SMTP dispatch error';
-      }
-    } else if (emailProvider === 'resend') {
-      try {
-        const response = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.RESEND_API_KEY!.trim()}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: fromAddress,
-            to: emailRecipients,
-            subject: params.subject,
-            text: params.textBody,
-            html: params.htmlBody,
-          }),
-        });
-        if (response.ok) {
-          deliveryStatus = 'sent';
-        } else {
-          const errText = await response.text();
-          deliveryStatus = 'failed';
-          errorMessage = `Resend HTTP ${response.status}: ${errText.slice(0, 240)}`;
-        }
-      } catch (err) {
-        deliveryStatus = 'failed';
-        errorMessage = err instanceof Error ? err.message : 'Resend dispatch error';
-      }
-    } else {
-      deliveryStatus = 'queued_no_provider';
-      errorMessage =
-        'Configure Microsoft 365 (MS_GRAPH_* or SMTP_*) or RESEND_API_KEY in server .env to enable live outbound email.';
-    }
-
-    try {
-      await db.insert(notificationLogs).values({
-        eventType: params.eventType,
-        recipients: emailRecipients,
-        subject: params.subject,
-        provider: emailProvider,
-        deliveryStatus,
-        errorMessage,
-        referenceId: params.referenceId ?? null,
-      });
-    } catch (logErr) {
-      console.error('Failed to write email notification log:', logErr);
-    }
-
-    return {
-      status: deliveryStatus,
-      provider: emailProvider,
+  const [emailResult, whatsappResult] = await Promise.all([
+    deliverEmailToRecipients({
+      eventType: params.eventType,
       recipients: emailRecipients,
-      error: errorMessage ?? undefined,
-    };
-  })();
-
-  const whatsappPromise = dispatchWhatsAppAlerts({
-    eventType: params.eventType,
-    subject: params.subject,
-    textBody: params.textBody,
-    recipients: whatsappRecipients,
-    referenceId: params.referenceId,
-  });
-
-  const [emailResult, whatsappResult] = await Promise.all([emailPromise, whatsappPromise]);
+      subject: params.subject,
+      textBody: params.textBody,
+      htmlBody: params.htmlBody,
+      referenceId: params.referenceId,
+    }),
+    dispatchWhatsAppAlerts({
+      eventType: params.eventType,
+      subject: params.subject,
+      textBody: params.textBody,
+      recipients: whatsappRecipients,
+      referenceId: params.referenceId,
+    }),
+  ]);
 
   return {
     ...emailResult,
@@ -568,11 +724,33 @@ export async function dispatchNotificationEmail(params: {
   };
 }
 
-export function escapeHtml(input: string): string {
-  return input
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+/**
+ * Sends a branded confirmation or status update email directly to the client's email address(es).
+ * Never throws so outbound mail issues never interrupt client or admin submissions.
+ */
+export async function dispatchClientConfirmationEmail(params: {
+  eventType:
+    | 'client_application_confirmation'
+    | 'client_site_order_confirmation'
+    | 'client_application_approved'
+    | 'client_site_activated'
+    | 'client_handover_ready';
+  to: string[];
+  subject: string;
+  textBody: string;
+  htmlBody: string;
+  referenceId?: string;
+}): Promise<void> {
+  try {
+    await deliverEmailToRecipients({
+      eventType: params.eventType,
+      recipients: params.to,
+      subject: params.subject,
+      textBody: params.textBody,
+      htmlBody: params.htmlBody,
+      referenceId: params.referenceId,
+    });
+  } catch (err) {
+    console.error(`Client confirmation email (${params.eventType}) error:`, err);
+  }
 }

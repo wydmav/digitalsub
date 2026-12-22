@@ -93,7 +93,53 @@ export const LESOTHO_DISTRICTS = [
   'Mafeteng',
 ] as const;
 
-export const SITE_POWER_SOURCES = ['Grid', 'Generator', 'Solar', 'UPS'] as const;
+export const LESOTHO_VAT_RATE = 0.15;
+
+export function calculateVatBreakdown(amountExclVat: number): {
+  exclVat: number;
+  vatAmount: number;
+  inclVat: number;
+} {
+  const exclVat = Number.isFinite(amountExclVat) ? Number(amountExclVat.toFixed(2)) : 0;
+  const vatAmount = Number((exclVat * LESOTHO_VAT_RATE).toFixed(2));
+  const inclVat = Number((exclVat + vatAmount).toFixed(2));
+  return { exclVat, vatAmount, inclVat };
+}
+
+export const SITE_POWER_SOURCES = [
+  'Regular mains electricity (LEC)',
+  'Backup generator',
+  'Solar power system',
+  'Battery backup / inverter (UPS)',
+] as const;
+
+export const CONTRACT_TERM_PRESETS = [
+  { value: 'term_6', label: '6 months', months: 6 },
+  { value: 'term_12', label: '12 months', months: 12 },
+  { value: 'term_24', label: '24 months', months: 24 },
+] as const;
+
+export function parseContractTermMonths(siteTermType: string | null | undefined): number | null {
+  if (!siteTermType) return null;
+  if (siteTermType === 'standard_36') return 36;
+  const preset = CONTRACT_TERM_PRESETS.find((p) => p.value === siteTermType);
+  if (preset) return preset.months;
+  const customMatch = /^custom_(\d+)$/.exec(siteTermType);
+  if (customMatch) {
+    const months = Number(customMatch[1]);
+    return Number.isInteger(months) && months >= 1 && months <= 120 ? months : null;
+  }
+  return null;
+}
+
+export function formatContractTermLabel(siteTermType: string | null | undefined): string {
+  if (!siteTermType) return 'Standard term';
+  if (siteTermType === 'co_terminus') return 'Co-terminus with existing Site Order';
+  if (siteTermType === 'standard_36') return '36 months (standard)';
+  const months = parseContractTermMonths(siteTermType);
+  if (months !== null) return `${months} month${months === 1 ? '' : 's'}`;
+  return siteTermType;
+}
 
 export const SITE_STATUSES = [
   { value: 'pending_installation', label: 'Pending installation' },
@@ -103,13 +149,37 @@ export const SITE_STATUSES = [
   { value: 'ended', label: 'Ended' },
 ] as const;
 
+export const HANDOVER_WORK_TYPES = [
+  'New Installation',
+  'Terminal / Equipment Replacement',
+  'Handover',
+  'Upgrade',
+] as const;
+
+export const STARLINK_TERMINAL_MODELS = [
+  'Starlink Mini Terminal',
+  'Starlink Standard Terminal',
+  'Starlink High Performance Kit',
+] as const;
+
+export const OTHER_EQUIPMENT_PRESETS = [
+  'Router / Access Point',
+  'Network Switch',
+  'UPS / Surge Protection',
+  'PoE Injector / Power Adapter',
+  'Outdoor Pole / Wall Mount',
+  'Other Equipment',
+] as const;
+
+export const EQUIPMENT_CONDITIONS = ['New', 'Good', 'Replaced', 'Used / Existing'] as const;
+
+export const COMPLETED_HANDOVER_FORM_SLOT = 99;
+
 export const PHOTO_RECORD_SLOTS = [
-  { index: 1, label: 'Site front / signage' },
   { index: 2, label: 'Dish on mount (wide shot)' },
   { index: 3, label: 'Mount fixings (close-up)' },
   { index: 4, label: 'Cable route and entry point' },
   { index: 5, label: 'Router placement and power' },
-  { index: 6, label: 'Serial number labels' },
   { index: 7, label: 'Starlink app: obstruction map' },
   { index: 8, label: 'Speed test screenshot' },
 ] as const;

@@ -7,7 +7,12 @@ import { ClientInstallationHandover } from '../components/client/ClientInstallat
 import { PartAApplicationForm } from '../components/client/PartAApplicationForm.tsx';
 import { SiteOrderBuilder } from '../components/client/SiteOrderBuilder.tsx';
 import { clientApi, getClientToken, setClientToken } from '../lib/api.ts';
-import { TCONNECT_ENTITY, formatMaloti } from '../shared/agreementContent.ts';
+import {
+  TCONNECT_ENTITY,
+  calculateVatBreakdown,
+  formatContractTermLabel,
+  formatMaloti,
+} from '../shared/agreementContent.ts';
 import type {
   InstallationReportRecord,
   MasterApplicationRecord,
@@ -708,30 +713,37 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
                           <th className="px-4 py-3">Site Order No.</th>
                           <th className="px-4 py-3">Site Name</th>
                           <th className="px-4 py-3">District</th>
-                          <th className="px-4 py-3">Plan</th>
-                          <th className="px-4 py-3 text-right">Monthly Fee</th>
+                          <th className="px-4 py-3">Plan &amp; Term</th>
+                          <th className="px-4 py-3 text-right">Monthly (Incl. VAT)</th>
                           <th className="px-4 py-3">Activation</th>
                           <th className="px-4 py-3">Term Ends</th>
                           <th className="px-4 py-3">Status</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E5E5EA]">
-                        {siteOrders.map((s) => (
-                          <tr key={s.id} className="hover:bg-[#FAFAFA]">
-                            <td className="px-4 py-3 font-mono text-xs">{s.siteOrderNo}</td>
-                            <td className="px-4 py-3 font-medium text-[#1D1D1F]">{s.siteName}</td>
-                            <td className="px-4 py-3 text-[#6E6E73]">{s.district}</td>
-                            <td className="px-4 py-3">{s.planCode}</td>
-                            <td className="px-4 py-3 text-right font-mono tabular-nums">
-                              {formatMaloti(s.discountedMonthlyFee)}
-                            </td>
-                            <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">{s.activationDate || 'Pending'}</td>
-                            <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">{s.siteTermEndsAt || '—'}</td>
-                            <td className="px-4 py-3 text-xs font-medium capitalize text-[#1D1D1F]">
-                              {s.status.replace(/_/g, ' ')}
-                            </td>
-                          </tr>
-                        ))}
+                        {siteOrders.map((s) => {
+                          const vat = calculateVatBreakdown(Number(s.discountedMonthlyFee || 0));
+                          return (
+                            <tr key={s.id} className="hover:bg-[#FAFAFA]">
+                              <td className="px-4 py-3 font-mono text-xs">{s.siteOrderNo}</td>
+                              <td className="px-4 py-3 font-medium text-[#1D1D1F]">{s.siteName}</td>
+                              <td className="px-4 py-3 text-[#6E6E73]">{s.district}</td>
+                              <td className="px-4 py-3 text-xs">
+                                <p className="font-medium text-[#1D1D1F]">{s.planCode}</p>
+                                <p className="text-[#6E6E73]">{formatContractTermLabel(s.siteTermType)}</p>
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
+                                <p className="font-semibold text-[#1D1D1F]">{formatMaloti(vat.inclVat)}</p>
+                                <p className="text-[11px] text-[#6E6E73]">{formatMaloti(vat.exclVat)} excl.</p>
+                              </td>
+                              <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">{s.activationDate || 'Pending'}</td>
+                              <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">{s.siteTermEndsAt || '—'}</td>
+                              <td className="px-4 py-3 text-xs font-medium capitalize text-[#1D1D1F]">
+                                {s.status.replace(/_/g, ' ')}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -742,6 +754,7 @@ export const ClientPortal: React.FC<ClientPortalProps> = ({ onNavigateAdmin }) =
             {activeTab === 'handover' && (
               <ClientInstallationHandover
                 reports={reports}
+                application={application}
                 defaultRepName={application.formData.companyRep?.name || `${user.firstName} ${user.lastName}`.trim()}
                 onReportAccepted={(updated) =>
                   setReports((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))

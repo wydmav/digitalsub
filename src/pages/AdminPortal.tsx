@@ -21,7 +21,12 @@ import { AdminInstallationBuilder } from '../components/admin/AdminInstallationB
 import { AdminLegacyArchive } from '../components/admin/AdminLegacyArchive.tsx';
 import { AdminSettingsPanel } from '../components/admin/AdminSettingsPanel.tsx';
 import { adminApi, getAdminToken, setAdminToken } from '../lib/api.ts';
-import { SITE_STATUSES, formatMaloti } from '../shared/agreementContent.ts';
+import {
+  SITE_STATUSES,
+  calculateVatBreakdown,
+  formatContractTermLabel,
+  formatMaloti,
+} from '../shared/agreementContent.ts';
 import type {
   InstallationReportRecord,
   LegacyContractRecord,
@@ -131,9 +136,12 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
   const [siteStatusEdit, setSiteStatusEdit] = useState<SiteOrderRecord['status']>('pending_installation');
   const [siteActDate, setSiteActDate] = useState('');
   const [siteNoticeSent, setSiteNoticeSent] = useState(false);
+  const [siteResendNotice, setSiteResendNotice] = useState(false);
+  const [siteAlreadyNotified, setSiteAlreadyNotified] = useState(false);
   const [siteTcName, setSiteTcName] = useState('');
   const [siteTcPos, setSiteTcPos] = useState('Operations Lead');
   const [siteTcSig, setSiteTcSig] = useState<string | null>(null);
+  const [siteSaveBanner, setSiteSaveBanner] = useState<string | null>(null);
 
   useEffect(() => {
     if (!getAdminToken() && window.location.pathname.startsWith('/admin/')) {
@@ -376,19 +384,26 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
     setSiteStatusEdit(order.status);
     setSiteActDate(order.activationDate || '');
     setSiteNoticeSent(order.activationNoticeSent);
+    setSiteAlreadyNotified(order.activationNoticeSent);
+    setSiteResendNotice(false);
     setSiteTcName(order.tconnectSignatory?.fullName || '');
     setSiteTcPos(order.tconnectSignatory?.position || 'Operations Lead');
     setSiteTcSig(order.tconnectSignatory?.signatureData || null);
+    setSiteSaveBanner(null);
   };
 
   const saveSiteOrderUpdate = async () => {
     if (!editingSiteId) return;
+    setSiteSaveBanner(null);
     try {
-      await adminApi.patch(`/site-orders/${editingSiteId}`, {
+      const result = await adminApi.patch<
+        SiteOrderRecord & { activationEmailSent?: boolean; activationEmailRecipients?: string[] }
+      >(`/site-orders/${editingSiteId}`, {
         status: siteStatusEdit,
         activationDate: siteActDate || null,
         activationNoticeSent: siteNoticeSent,
         activationNoticeDate: siteNoticeSent ? new Date().toISOString().split('T')[0] : null,
+        resendActivationNotice: siteResendNotice,
         tconnectSignatory: siteTcName
           ? {
               fullName: siteTcName,
@@ -399,6 +414,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
           : null,
       });
       setEditingSiteId(null);
+      if (result.activationEmailSent && result.activationEmailRecipients?.length) {
+        setSiteSaveBanner(
+          `Site updated and Service Activation Notice emailed via Microsoft 365 to ${result.activationEmailRecipients.join(', ')}.`
+        );
+      } else {
+        setSiteSaveBanner(`Site Order ${result.siteOrderNo} updated successfully.`);
+      }
       await loadAdminData();
     } catch (err) {
       setPortalError(err instanceof Error ? err.message : 'Failed to update Site Order.');
@@ -1032,9 +1054,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                   <div className="border-b border-[#E5E5EA] pb-4">
                     <h2 className="text-2xl font-semibold text-[#1D1D1F]">Schedule 3 — Master Schedule of Sites</h2>
                     <p className="text-xs text-[#6E6E73]">
-                      Manage Annexure A Site Orders, countersignatures, Activation Notices, and 36-month Site Terms.
+                      Manage Annexure A Site Orders, countersignatures, custom Site Terms, and automated Microsoft 365 Activation Notices.
                     </p>
                   </div>
+
+                  {siteSaveBanner && (
+                    <div role="status" className="rounded-xl border border-[#BBF7D0] bg-[#F0FDF4] px-4 py-3 text-sm text-[#15803D]">
+                      {siteSaveBanner}
+                    </div>
+                  )}
 
                   {editingSiteId && (
                     <div className="rounded-xl border border-[#D2D2D7] bg-[#F5F5F7] p-5 space-y-4">
@@ -1058,10 +1086,33 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                           <label className="block text-xs text-[#6E6E73] mb-1">Site Activation Date</label>
                           <input type="date" value={siteActDate} onChange={(e) => setSiteActDate(e.target.value)} className="tc-input font-mono" />
                         </div>
-                        <label className="flex items-center gap-2 pt-5 text-sm cursor-pointer">
-                          <input type="checkbox" checked={siteNoticeSent} onChange={(e) => setSiteNoticeSent(e.target.checked)} className="h-4 w-4 accent-[#1D1D1F]" />
-                          Activation Notice sent
-                        </label>
+                        <div className="pt-4 space-y-1.5">
+                          <label className="flex items-center gap-2 text-sm cursor-pointer font-medium text-[#1D1D1F]">
+                            <input
+                              type="checkbox"
+                              checked={siteNoticeSent}
+                              onChange={(e) => setSiteNoticeSent(e.target.checked)}
+                              className="h-4 w-4 accent-[#1D1D1F]"
+                            />
+                            Activation Notice sent
+                          </label>
+                          <p className="text-[11px] leading-snug text-[#6E6E73]">
+                            {siteAlreadyNotified
+                              ? 'Already emailed to the client.'
+                              : 'Automatically emails the client via Microsoft 365 when saved.'}
+                          </p>
+                          {siteAlreadyNotified && siteNoticeSent && (
+                            <label className="flex items-center gap-1.5 text-xs text-[#EA580C] cursor-pointer pt-0.5">
+                              <input
+                                type="checkbox"
+                                checked={siteResendNotice}
+                                onChange={(e) => setSiteResendNotice(e.target.checked)}
+                                className="h-3.5 w-3.5 accent-[#EA580C]"
+                              />
+                              Resend Activation Notice email
+                            </label>
+                          )}
+                        </div>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                         <input value={siteTcName} onChange={(e) => setSiteTcName(e.target.value)} placeholder="T-Connect Countersignatory Name" className="tc-input" />
@@ -1092,40 +1143,52 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({ onNavigateClient }) =>
                         <tr>
                           <th className="px-4 py-3">Site Order</th>
                           <th className="px-4 py-3">Client / Site</th>
-                          <th className="px-4 py-3">Plan</th>
-                          <th className="px-4 py-3 text-right">Monthly (M)</th>
+                          <th className="px-4 py-3">Plan &amp; Term</th>
+                          <th className="px-4 py-3 text-right">Monthly (Incl. VAT)</th>
                           <th className="px-4 py-3">Activation</th>
                           <th className="px-4 py-3">Status</th>
                           <th className="px-4 py-3 text-right">Manage</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[#E5E5EA]">
-                        {siteOrders.map((o) => (
-                          <tr key={o.id} className="hover:bg-[#FAFAFA]">
-                            <td className="px-4 py-3 font-mono text-xs">{o.siteOrderNo}</td>
-                            <td className="px-4 py-3">
-                              <p className="font-medium text-[#1D1D1F]">{o.siteName}</p>
-                              <p className="text-xs text-[#6E6E73]">
-                                {o.companyName} · {o.district}
-                              </p>
-                            </td>
-                            <td className="px-4 py-3 text-xs">{o.planCode}</td>
-                            <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
-                              {formatMaloti(o.discountedMonthlyFee)}
-                            </td>
-                            <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">{o.activationDate || 'Pending'}</td>
-                            <td className="px-4 py-3 text-xs font-medium capitalize">{o.status.replace(/_/g, ' ')}</td>
-                            <td className="px-4 py-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => openSiteEditor(o)}
-                                className="text-xs font-medium text-[#EA580C] hover:underline"
-                              >
-                                Activate / Edit
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {siteOrders.map((o) => {
+                          const vat = calculateVatBreakdown(Number(o.discountedMonthlyFee || 0));
+                          return (
+                            <tr key={o.id} className="hover:bg-[#FAFAFA]">
+                              <td className="px-4 py-3 font-mono text-xs">{o.siteOrderNo}</td>
+                              <td className="px-4 py-3">
+                                <p className="font-medium text-[#1D1D1F]">{o.siteName}</p>
+                                <p className="text-xs text-[#6E6E73]">
+                                  {o.companyName} · {o.district}
+                                </p>
+                              </td>
+                              <td className="px-4 py-3 text-xs">
+                                <p className="font-medium text-[#1D1D1F]">{o.planCode}</p>
+                                <p className="text-[#6E6E73]">{formatContractTermLabel(o.siteTermType)}</p>
+                              </td>
+                              <td className="px-4 py-3 text-right font-mono tabular-nums text-xs">
+                                <p className="font-semibold text-[#1D1D1F]">{formatMaloti(vat.inclVat)}</p>
+                                <p className="text-[11px] text-[#6E6E73]">{formatMaloti(vat.exclVat)} excl.</p>
+                              </td>
+                              <td className="px-4 py-3 font-mono text-xs text-[#6E6E73]">
+                                <p>{o.activationDate || 'Pending'}</p>
+                                {o.activationNoticeSent && (
+                                  <p className="text-[11px] text-[#15803D]">Notice sent</p>
+                                )}
+                              </td>
+                              <td className="px-4 py-3 text-xs font-medium capitalize">{o.status.replace(/_/g, ' ')}</td>
+                              <td className="px-4 py-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => openSiteEditor(o)}
+                                  className="text-xs font-medium text-[#EA580C] hover:underline"
+                                >
+                                  Activate / Edit
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
